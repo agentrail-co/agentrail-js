@@ -32,11 +32,12 @@ Argus writes it (`apps/api/sdk-contract.json`, kept current by
 `apps/api/test/sdk-contract.test.ts`). It is copied here byte for byte and
 never edited here.
 
-Copied from Argus commit `b9f706771`, branch `fix/linkage-wire-behind-edge`
-(argus#762), including the request facts an MCP span carries, the header
-names no caller writes (now with the names Render's proxy and an Agentrail
-edge add on the way), and the CLI header with the event's `cli` (sha256
-`49fa11fd358a233f138adb73273fccf86997eda3bd037c8b877671c62d1f4cc4`).
+Copied from Argus commit `4a6319440`, branch `feat/expand-harness-detection`
+(argus#1025), including the request facts an MCP span carries, the header
+names no caller writes (now with the names CloudFront, Fastly and Akamai add
+on the way, beside those Render's proxy and an Agentrail edge add), and the
+CLI header with the event's `cli` (sha256
+`dbb86cd937b3884e6db1743a1f608b4829a2347f3e591cfee971314f4ecd11ab`).
 
 To take a newer one: copy argus's `apps/api/sdk-contract.json` over this
 file, change the commit above, and run `pnpm test`. A test that fails then

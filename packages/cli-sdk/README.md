@@ -114,6 +114,14 @@ x-agentrail-cli: v=1, sdk="0.3.0", cli="acme", cliv="2.3.1",
 | `agent`, `agentv` | The agent running the CLI, when one is detected                                                 |
 | `ev`              | The names of the environment variables that said so, never their values                         |
 | `cmd`             | The command, by the names your code declared: `deploy create`, also when someone typed an alias |
+| `mid`             | The machine, as SHA-256 of the id the operating system keeps for it and your session scope      |
+
+`mid` hashes the system's own machine id (`/etc/machine-id` on Linux,
+`IOPlatformUUID` on macOS, `MachineGuid` on Windows) with your CLI's session
+scope, so the system's id never leaves the machine, two companies' CLIs never
+send one value, and nothing is written to the machine. Actor Trust reads it
+to tell one machine's many signups apart from many people's. Where the system
+keeps none, the header goes without it.
 
 It is an [RFC 9651](https://www.rfc-editor.org/rfc/rfc9651) Dictionary.
 A later version only adds members.

@@ -212,6 +212,40 @@ which run and session. The SDK records that on the request's step, with the
 session sent only as a keyed hash, so the agent's CLI runs join its journey.
 Nothing to configure here.
 
+## Actor Trust
+
+```js
+import {
+  createTrustClient,
+  formatAgentTrustResponse,
+  trustRequestOf,
+} from 'agentrail-node';
+
+const trust = createTrustClient({
+  secretKey: process.env.AGENTRAIL_SECRET_KEY,
+});
+
+app.post('/signup', async (req, res) => {
+  const verdict = await trust.checkpoint({
+    surface: 'api',
+    checkpoint: 'signup',
+    email: req.body.email,
+    incomingRequest: trustRequestOf(req),
+  });
+  const agentAnswer = formatAgentTrustResponse(verdict);
+  if (agentAnswer !== null)
+    return res.status(agentAnswer.status).json(agentAnswer.body);
+  // …create the account
+});
+```
+
+`trustRequestOf(req)` gives the checkpoint the request's headers and URL,
+and the client's address only as your framework resolved it (`req.ip`,
+under Express's or Fastify's own trusted-proxy setting), or the TCP peer's
+with `{ socketAddress: true }` on a server nothing stands in front of. The
+client, its options and the webhook check are `agentrail-core`'s:
+[Actor Trust](https://github.com/agentrail-co/agentrail-js/tree/main/packages/core#actor-trust).
+
 ## Documentation
 
 | Topic                                                                                                                 | Guide                                                                                   |

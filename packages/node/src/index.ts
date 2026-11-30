@@ -12,3 +12,28 @@ export {
 export type { AgentrailNode } from './client.js';
 export type { StructuredLog } from './privacy.js';
 export { init } from './init.js';
+export {
+  ACTOR_TOKEN_COOKIE,
+  DEFAULT_TRUST_ENDPOINT,
+  SELF_TEST_HEADER,
+  TrustCheckpointHttpError,
+  TrustCheckpointInvalidResponseError,
+  TrustClientConfigError,
+  createTrustClient,
+  effectiveTrustAction,
+  formatAgentTrustResponse,
+  mcpTrustFacts,
+  verifyTrustWebhook,
+  type AgentTrustGuidanceResponse,
+  type AgentTrustResponseOptions,
+  type TrustCheckpointInput,
+  type TrustCheckpointOutcome,
+  type TrustCheckpointVerdict,
+  type TrustClient,
+  type TrustClientOptions,
+  type TrustDegradedReason,
+  type TrustIncomingRequest,
+  type TrustRecommendedAction,
+  type TrustWebhookVerificationResult,
+} from 'agentrail-core';
+export { trustRequestOf, type TrustRequestOptions } from './trust.js';

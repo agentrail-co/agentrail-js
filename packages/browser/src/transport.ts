@@ -1,6 +1,12 @@
 import type { AgentrailEvent, Component } from 'agentrail-core';
 
-import type { BrowserCall, FrameBatch, Fingerprint } from './wire.js';
+import { readActorToken } from './trust.js';
+import type {
+  BrowserCall,
+  BrowserTrust,
+  FrameBatch,
+  Fingerprint,
+} from './wire.js';
 
 /** The collector answered a call with a refusal: its status says why. */
 export class BrowserCollectorRefusedError extends Error {
@@ -48,6 +54,14 @@ export interface TransportOptions {
   readonly onError: (error: Error) => void;
   /** Called first on every send, so what is buffered elsewhere joins it. */
   readonly beforeSend: () => void;
+  /** An Agentrail Self-Test run's token: every call carries it. */
+  readonly selfTestToken?: string | undefined;
+  /**
+   * Told of each actor token the collector answered a fetch with: `final`
+   * for a submit's, `base` for any other call's. A beacon's answer is never
+   * read.
+   */
+  readonly onTrustToken?: (token: string, kind: 'base' | 'final') => void;
 }
 
 export interface Transport {
@@ -61,6 +75,16 @@ export interface Transport {
    * fetch after a while unless a send takes it first.
    */
   send(how: 'fetch' | 'beacon'): void;
+  /**
+   * Sends everything queued by fetch, the last call carrying `trust` (with
+   * the Self-Test token, where there is one), and resolves with the actor
+   * token the collector answered it with: undefined where it answered none,
+   * failed, or took longer than `timeoutMs`, each failure told to `onError`.
+   */
+  submit(
+    trust: Omit<BrowserTrust, 'selfTestToken'>,
+    timeoutMs: number,
+  ): Promise<string | undefined>;
   stop(): void;
 }
 
@@ -81,6 +105,9 @@ export function createTransport(options: TransportOptions): Transport {
     key: options.key,
     component: options.component,
     tab: options.tab,
+    ...(options.selfTestToken === undefined
+      ? {}
+      : { trust: { selfTestToken: options.selfTestToken } }),
   };
   const sizeOf = (item: unknown) =>
     encoder.encode(JSON.stringify(item)).byteLength;
@@ -127,51 +154,78 @@ export function createTransport(options: TransportOptions): Transport {
     return packed;
   }
 
-  /** Hands a call to the browser; false when it would not queue its beacon. */
-  function deliver(call: BrowserCall, how: 'fetch' | 'beacon'): boolean {
-    const body = JSON.stringify(call);
-    if (how === 'beacon' && options.beacon !== null)
-      return options.beacon(
-        options.endpoint,
-        new Blob([body], { type: 'text/plain;charset=UTF-8' }),
-      );
-    options
-      .fetch(options.endpoint, {
+  /**
+   * Fetches a call, and resolves with the actor token its answer carried;
+   * a refusal or a failure is told to `onError`, never thrown.
+   */
+  async function post(
+    call: BrowserCall,
+    keepalive: boolean,
+    signal?: AbortSignal,
+  ): Promise<string | undefined> {
+    let token: string | undefined;
+    try {
+      const response = await options.fetch(options.endpoint, {
         method: 'POST',
         // Text, so a cross-origin call needs no preflight.
         headers: { 'content-type': 'text/plain;charset=UTF-8' },
-        body,
+        body: JSON.stringify(call),
         // Only a closing page's fetch outlives it: an open page's sends stay
         // out of the budget its last calls go in.
-        keepalive: how === 'beacon',
+        keepalive,
         credentials: 'omit',
-      })
-      .then(
-        (response) => {
-          if (!response.ok)
-            options.onError(new BrowserCollectorRefusedError(response.status));
-        },
-        (error: unknown) => {
-          // Fetch rejects only when the call never got an answer.
-          if (!(error instanceof TypeError)) throw error;
-          options.onError(
-            new BrowserCollectorUnavailableError(error.message, {
-              cause: error,
-            }),
-          );
-        },
+        ...(signal === undefined ? {} : { signal }),
+      });
+      if (!response.ok) {
+        options.onError(new BrowserCollectorRefusedError(response.status));
+        return undefined;
+      }
+      if (!response.headers.get('content-type')?.includes('application/json'))
+        return undefined;
+      const answer: unknown = await response.json();
+      token = readActorToken(
+        typeof answer === 'object' && answer !== null
+          ? (answer as Record<string, unknown>).trustToken
+          : undefined,
       );
+    } catch (error) {
+      // Fetch rejects when the call never got an answer, or its answer
+      // broke off (a TypeError) or did not come in time (a DOMException);
+      // an answer that is no JSON is a SyntaxError.
+      if (
+        !(error instanceof TypeError) &&
+        !(error instanceof DOMException) &&
+        !(error instanceof SyntaxError)
+      )
+        throw error;
+      options.onError(
+        new BrowserCollectorUnavailableError(error.message, { cause: error }),
+      );
+      return undefined;
+    }
+    if (token !== undefined)
+      options.onTrustToken?.(
+        token,
+        call.trust?.cadence === undefined ? 'base' : 'final',
+      );
+    return token;
+  }
+
+  /** Hands a call to the browser; false when it would not queue its beacon. */
+  function deliver(call: BrowserCall, how: 'fetch' | 'beacon'): boolean {
+    if (how === 'beacon' && options.beacon !== null)
+      return options.beacon(
+        options.endpoint,
+        new Blob([JSON.stringify(call)], {
+          type: 'text/plain;charset=UTF-8',
+        }),
+      );
+    void post(call, how === 'beacon');
     return true;
   }
 
-  function later(): void {
-    timer ??= setTimeout(() => {
-      timer = null;
-      send('fetch');
-    }, FLUSH_MS);
-  }
-
-  function send(how: 'fetch' | 'beacon'): void {
+  /** Takes what `beforeSend` hands over into the queue, starting no send of its own. */
+  function gather(): void {
     if (timer !== null) {
       clearTimeout(timer);
       timer = null;
@@ -182,6 +236,24 @@ export function createTransport(options: TransportOptions): Transport {
     } finally {
       gathering = false;
     }
+  }
+
+  function clear(): void {
+    events = [];
+    behaviour = [];
+    fingerprints = [];
+    queuedBytes = 0;
+  }
+
+  function later(): void {
+    timer ??= setTimeout(() => {
+      timer = null;
+      send('fetch');
+    }, FLUSH_MS);
+  }
+
+  function send(how: 'fetch' | 'beacon'): void {
+    gather();
     // A page's budget for beacons can be full (its own `keepalive` calls
     // take it too): what the browser would not queue stays queued, in the
     // order it came, for a page that comes back to send.
@@ -225,6 +297,23 @@ export function createTransport(options: TransportOptions): Transport {
       queued(fingerprint);
     },
     send,
+    submit(trust, timeoutMs) {
+      gather();
+      const packed = calls();
+      clear();
+      const last = packed.pop() ?? {
+        ...base,
+        events: [],
+        behaviour: [],
+        fingerprints: [],
+      };
+      for (const call of packed) void post(call, false);
+      return post(
+        { ...last, trust: { ...base.trust, ...trust } },
+        false,
+        AbortSignal.timeout(timeoutMs),
+      );
+    },
     stop() {
       stopped = true;
       if (timer !== null) clearTimeout(timer);

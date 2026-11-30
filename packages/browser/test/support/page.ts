@@ -90,6 +90,7 @@ export function onPage(
     window.fetch = realFetch;
     Reflect.deleteProperty(window.navigator, 'sendBeacon');
     document.cookie = 'agentrail_session=; Max-Age=0; Path=/';
+    document.cookie = 'agentrail_at=; Max-Age=0; Path=/';
     window.sessionStorage.clear();
     window.history.replaceState(null, '', '/');
   });

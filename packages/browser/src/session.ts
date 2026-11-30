@@ -90,6 +90,29 @@ export function doneOnTab(
   };
 }
 
+/**
+ * A value kept for the tab's life in `sessionStorage`: `value` where one is
+ * given (kept for the tab's next pages), else what the tab kept. Where
+ * storage is refused or full, only the page's own.
+ */
+export function keptOnTab(
+  window: Page,
+  key: string,
+  value: string | undefined,
+): string | undefined {
+  let storage: Storage;
+  try {
+    storage = window.sessionStorage;
+  } catch (error) {
+    // Reading `sessionStorage` itself throws where storage is denied.
+    if (error instanceof DOMException) return value;
+    throw error;
+  }
+  if (value === undefined) return storage.getItem(key) ?? undefined;
+  keep(storage, key, value);
+  return value;
+}
+
 /** How far the page's clock may stand from the wall clock before it is set again. */
 const CLOCK_DRIFT_MS = 1_000;
 

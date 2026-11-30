@@ -202,6 +202,12 @@ export interface AgentrailEvent {
    * session it named is the step's `session`, as a keyed hash.
    */
   readonly cli?: CliFacts | null | undefined;
+  /**
+   * The Actor Trust Self-Test token the request carried (`x-agentrail-self-test`
+   * or `?agentrail_self_test=`, `readSelfTestToken`): it marks the step as
+   * the workspace's own test run. Absent where it carried none.
+   */
+  readonly selfTestToken?: string | undefined;
   /** What was hashed or dropped here, and why. */
   readonly redactions: { readonly field: string; readonly reason: string }[];
 }
@@ -221,6 +227,12 @@ export interface CliFacts {
   /** The names of the variables the agent or CI was told by, never their values. */
   readonly evidence: readonly string[];
   readonly sdkVersion: string;
+  /**
+   * The CLI's machine id (the header's `mid`): 64 hex characters of SHA-256
+   * over a random id kept on the machine, never a hardware id. Absent where
+   * the CLI kept none.
+   */
+  readonly machineId?: string | undefined;
 }
 
 /** How a WebMCP tool run ended: `is_error` for a result that said it failed. */

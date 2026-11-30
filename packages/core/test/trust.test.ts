@@ -1,0 +1,326 @@
+import { createHmac } from 'node:crypto';
+
+import { describe, expect, it } from 'vitest';
+
+import {
+  TrustClientConfigError,
+  createTrustClient,
+  formatAgentTrustResponse,
+  formatCliHeader,
+  mcpTrustFacts,
+  selfTestTokenOf,
+  verifyTrustWebhook,
+  type TrustDegradedReason,
+} from '../src/index.js';
+
+/** A whole verdict, as the API answers a checkpoint. */
+const VERDICT = {
+  checkpointId: 'chk_01',
+  mode: 'active',
+  enforced: true,
+  actorClass: 'autonomous_agent',
+  accountability: 'anonymous_agent',
+  behavioralDisposition: 'welcome_evaluating_agent',
+  rung: 2,
+  riskLevel: 'medium',
+  confidence: 'high',
+  recommendedAction: 'allow_sandbox',
+  signals: ['teleport_clicks'],
+  reasons: [
+    { signal: 'teleport_clicks', summary: 'Every click came without a path.' },
+  ],
+  matchedRule: {
+    ruleId: 'rule_01',
+    ruleName: 'Sandbox anonymous agents',
+    mode: 'active',
+    rung: 2,
+    recommendedAction: 'allow_sandbox',
+  },
+  shadowRuleMatches: [],
+  cluster: { primaryClusterId: 'cl_01', linkedAccounts24h: 3 },
+  pAgent: 0.93,
+  engineVersion: '2026.11.1',
+} as const;
+
+const SIGNUP = { surface: 'api', checkpoint: 'signup' } as const;
+
+/** A client whose calls answer `answer`, and the bodies it sent. */
+function clientAnswering(
+  answer: () => Response | Promise<Response>,
+  options: { trustedProxyHeaders?: boolean } = {},
+) {
+  const bodies: Record<string, unknown>[] = [];
+  const degraded: TrustDegradedReason[] = [];
+  const client = createTrustClient({
+    endpoint: 'https://api.example.com/',
+    secretKey: 'sk_test_example',
+    ...options,
+    fetch: (_url, init) => {
+      bodies.push(JSON.parse(init?.body as string) as Record<string, unknown>);
+      return Promise.resolve(answer());
+    },
+    onDegraded: (reason) => {
+      degraded.push(reason);
+    },
+  });
+  return { client, bodies, degraded };
+}
+
+describe('the trust checkpoint', () => {
+  // Fails if someone lets a refused key fall open like an outage: every
+  // signup would go unchecked, silently, on a browser key or a revoked one.
+  it('throws on a key the API refuses, and lets the route go on through an outage', async () => {
+    for (const status of [401, 403]) {
+      const { client } = clientAnswering(() => new Response(null, { status }));
+      await expect(client.checkpoint(SIGNUP)).rejects.toThrow(
+        TrustClientConfigError,
+      );
+    }
+    const down = clientAnswering(() => new Response(null, { status: 503 }));
+    await expect(down.client.checkpoint(SIGNUP)).resolves.toMatchObject({
+      degraded: true,
+      recommendedAction: 'allow',
+    });
+    expect(down.degraded).toEqual(['http_error']);
+    const offline = clientAnswering(() => {
+      throw new TypeError('fetch failed');
+    });
+    await expect(offline.client.checkpoint(SIGNUP)).resolves.toMatchObject({
+      degraded: true,
+    });
+    expect(offline.degraded).toEqual(['network_error']);
+  });
+
+  // Fails if someone acts on a 200 that is missing a promised field (a
+  // cluster without its count, a matched rule without its action): a route
+  // would read undefined as its verdict.
+  it('takes a 200 only as a whole verdict', async () => {
+    const whole = clientAnswering(() =>
+      Response.json({ ...VERDICT, added: 1 }),
+    );
+    const outcome = await whole.client.checkpoint(SIGNUP);
+    expect(outcome).toEqual({ ...VERDICT, degraded: false });
+
+    const broken = [
+      { ...VERDICT, cluster: { primaryClusterId: 'cl_01' } },
+      { ...VERDICT, matchedRule: { ...VERDICT.matchedRule, rung: 4 } },
+      { ...VERDICT, shadowRuleMatches: [{ ruleId: 'rule_02' }] },
+      { ...VERDICT, behavioralDisposition: 'friendly' },
+      { ...VERDICT, reasons: [{ signal: 'teleport_clicks' }] },
+    ];
+    for (const body of broken) {
+      const { client, degraded } = clientAnswering(() => Response.json(body));
+      await expect(client.checkpoint(SIGNUP)).resolves.toMatchObject({
+        degraded: true,
+        recommendedAction: 'allow',
+      });
+      expect(degraded).toEqual(['invalid_response']);
+    }
+  });
+
+  // Fails if someone reads forwarding headers by default: any caller could
+  // write x-forwarded-for and be scored as another address.
+  it('reads a forwarded address only when told the proxy is trusted', async () => {
+    const headers = {
+      'x-forwarded-for': '203.0.113.9, 10.0.0.1',
+      'cf-connecting-ip': '203.0.113.7',
+      'x-real-ip': '203.0.113.8',
+    };
+    const plain = clientAnswering(() => Response.json(VERDICT));
+    await plain.client.checkpoint({
+      ...SIGNUP,
+      incomingRequest: { headers },
+    });
+    expect(plain.bodies[0]?.request).not.toHaveProperty('ip');
+
+    const given = clientAnswering(() => Response.json(VERDICT));
+    await given.client.checkpoint({
+      ...SIGNUP,
+      incomingRequest: { headers, ip: '198.51.100.4' },
+    });
+    expect(given.bodies[0]?.request).toMatchObject({ ip: '198.51.100.4' });
+
+    const trusted = clientAnswering(() => Response.json(VERDICT), {
+      trustedProxyHeaders: true,
+    });
+    await trusted.client.checkpoint({
+      ...SIGNUP,
+      incomingRequest: { headers },
+    });
+    expect(trusted.bodies[0]?.request).toMatchObject({ ip: '203.0.113.7' });
+  });
+
+  // Fails if someone sends what the request carried empty or as it came:
+  // the API refuses an empty Self-Test token, and the whole checkpoint with it.
+  it('reads the request into the checkpoint, leaving out what is empty', async () => {
+    const { client, bodies } = clientAnswering(() => Response.json(VERDICT));
+    await client.checkpoint({
+      ...SIGNUP,
+      incomingRequest: new Request(
+        'https://app.example.com/signup?agentrail_self_test=',
+        {
+          headers: {
+            'user-agent': 'ExampleAgent/1.0',
+            cookie: 'agentrail_at=; theme=dark',
+            'x-agentrail-cli': formatCliHeader({
+              sdkVersion: '0.6.0',
+              cli: 'acme',
+              run: '0193f2c4-7a1b-7c3d-8e4f-0123456789ab',
+              sequence: 1,
+              session: '5f2c09d1aa0b4c3e9d8f7e6d5c4b3a29',
+              sessionFrom: 'local',
+              mode: 'interactive',
+              machineId: 'b'.repeat(64),
+            }),
+            'mcp-protocol-version': '2025-06-18',
+          },
+        },
+      ),
+    });
+    const [body] = bodies;
+    expect(body).not.toHaveProperty('selfTestToken');
+    expect(body).not.toHaveProperty('actorToken');
+    expect(body?.request).toMatchObject({
+      userAgent: 'ExampleAgent/1.0',
+      cliStartedBy: 'terminal',
+      cliMachineId: 'b'.repeat(64),
+      mcpProtocolVersion: '2025-06-18',
+    });
+
+    await client.checkpoint({
+      ...SIGNUP,
+      incomingRequest: {
+        headers: {
+          cookie: 'agentrail_at=tok.abc-123',
+          'user-agent': 'ExampleAgent/1.0',
+          'x-agentrail-self-test': 'st.1.n.m',
+        },
+        url: '/signup?agentrail_test=st.2.n.m',
+      },
+      request: { userAgent: 'named-by-the-route' },
+    });
+    expect(bodies[1]).toMatchObject({
+      actorToken: 'tok.abc-123',
+      selfTestToken: 'st.1.n.m',
+      request: { userAgent: 'named-by-the-route' },
+    });
+  });
+});
+
+describe('the Self-Test token', () => {
+  // Fails if someone takes the first parameter even when it is empty: a
+  // run opened with `agentrail_test` behind an empty `agentrail_self_test`
+  // would go unmarked.
+  it('is the header’s, else the first query parameter that reads', () => {
+    const url = new URL(
+      'https://app.example.com/?agentrail_self_test=&agentrail_test=st.9.n.m',
+    );
+    expect(selfTestTokenOf(url, null)).toBe('st.9.n.m');
+    expect(selfTestTokenOf(url, 'st.1.n.m')).toBe('st.1.n.m');
+    expect(
+      selfTestTokenOf(
+        new URL(`https://app.example.com/?agentrail_test=${'a'.repeat(129)}`),
+        null,
+      ),
+    ).toBeUndefined();
+  });
+});
+
+describe('the agent answer', () => {
+  // Fails if someone words every answer around a claim URL: an agent told
+  // to share a link it was never given has nothing to do.
+  it('names the claim URL only when it has one', () => {
+    const verdict = {
+      enforced: true,
+      recommendedAction: 'require_owner_claim',
+    } as const;
+    const withUrl = formatAgentTrustResponse(verdict, {
+      claimUrl: 'https://app.example.com/claim/abc',
+    });
+    expect(withUrl?.body.claimUrl).toBe('https://app.example.com/claim/abc');
+    expect(withUrl?.body.message).toContain('claim URL');
+    const without = formatAgentTrustResponse(verdict);
+    expect(without?.status).toBe(403);
+    expect(without?.body).not.toHaveProperty('claimUrl');
+    expect(without?.body.message).not.toContain('claim URL');
+    expect(
+      formatAgentTrustResponse({ enforced: false, recommendedAction: 'block' }),
+    ).toBeNull();
+  });
+});
+
+describe('an MCP initialize', () => {
+  // Fails if someone sends the capabilities' contents, or leaves out the
+  // protocol version: the checkpoint takes names only.
+  it('gives its protocol version and capability names', () => {
+    expect(
+      mcpTrustFacts({
+        protocolVersion: '2025-06-18',
+        capabilities: { roots: { listChanged: true }, sampling: {} },
+        clientInfo: { name: 'example-client' },
+      }),
+    ).toEqual({
+      mcpProtocolVersion: '2025-06-18',
+      mcpCapabilities: ['roots', 'sampling'],
+    });
+  });
+});
+
+describe('a trust webhook', () => {
+  const body = '{"type":"trust.alert","id":"evt_01"}';
+  const now = 1_790_000_000;
+  function signed(...secrets: string[]): Headers {
+    const signatures = secrets
+      .map(
+        (secret) =>
+          `v1=${createHmac('sha256', secret)
+            .update(`${String(now)}.${body}`)
+            .digest('hex')}`,
+      )
+      .join(',');
+    return new Headers({
+      'x-agentrail-trust-signature': `t=${String(now)},${signatures}`,
+      'x-agentrail-trust-delivery-id': 'dlv_01',
+    });
+  }
+  const at = { now: () => now * 1000 };
+
+  // Fails if someone checks only the first secret or the first signature:
+  // during a rotation, a receiver holding either secret would refuse
+  // Agentrail's own deliveries.
+  it('is accepted under either secret of a rotation', async () => {
+    const headers = signed('whsec_new', 'whsec_old');
+    await expect(
+      verifyTrustWebhook(body, headers, 'whsec_old', at),
+    ).resolves.toEqual({
+      ok: true,
+      timestamp: now,
+      deliveryId: 'dlv_01',
+    });
+    await expect(
+      verifyTrustWebhook(
+        body,
+        signed('whsec_old'),
+        ['whsec_new', 'whsec_old'],
+        at,
+      ),
+    ).resolves.toMatchObject({ ok: true });
+  });
+
+  // Fails if someone stops checking the body or the time: a forged or
+  // replayed alert would be taken as Agentrail's.
+  it('refuses a changed body, another secret, and an old delivery', async () => {
+    const headers = signed('whsec_new');
+    await expect(
+      verifyTrustWebhook(`${body} `, headers, 'whsec_new', at),
+    ).resolves.toEqual({ ok: false, reason: 'invalid_signature' });
+    await expect(
+      verifyTrustWebhook(body, headers, ['whsec_other'], at),
+    ).resolves.toEqual({ ok: false, reason: 'invalid_signature' });
+    await expect(
+      verifyTrustWebhook(body, headers, 'whsec_new', {
+        now: () => (now + 301) * 1000,
+      }),
+    ).resolves.toEqual({ ok: false, reason: 'expired' });
+  });
+});

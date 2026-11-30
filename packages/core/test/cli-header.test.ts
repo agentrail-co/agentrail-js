@@ -112,4 +112,27 @@ describe('the CLI header', () => {
     expect(readCliHeader(later.value)).toEqual(later.reads);
     for (const value of unread) expect(readCliHeader(value)).toBeNull();
   });
+
+  // Fails if someone stops writing or reading `mid`: the edge and the
+  // server SDKs would never see the CLI's machine id, and Actor Trust's
+  // CLI machine clusters would stay empty.
+  it('carries the machine id as a member later than version 1', () => {
+    const machineId = 'a'.repeat(64);
+    const value = formatCliHeader({ ...MINIMAL, machineId });
+    expect(value).toContain(`mid="${machineId}"`);
+    expect(readCliHeader(value)?.machineId).toBe(machineId);
+  });
+
+  // Fails if someone makes a machine id that does not read drop the whole
+  // header: a CLI on another SDK that wrote one this reader does not take
+  // would lose its command, run and session as well.
+  it('leaves out a machine id it cannot read, and keeps the rest', () => {
+    const value = `${formatCliHeader(MINIMAL)}, mid="not-a-machine"`;
+    const read = readCliHeader(value);
+    expect(read?.run).toBe(MINIMAL.run);
+    expect(read?.machineId).toBeUndefined();
+    expect(() =>
+      formatCliHeader({ ...MINIMAL, machineId: 'not-a-machine' }),
+    ).toThrow(CliHeaderInputError);
+  });
 });

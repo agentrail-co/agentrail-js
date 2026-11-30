@@ -6,8 +6,8 @@
 What every Agentrail component shares, wherever the Fetch API and WebCrypto
 run: the event the collector takes, markers, the workspace's keyed hash, W3C
 trace context, the session cookie, the signed trace handoff, the header a
-CLI sends its own API, the Web Bot Auth check and the client that sends events
-to the collector.
+CLI sends its own API, the Web Bot Auth check, the client that sends events
+to the collector, and Actor Trust's checkpoint client.
 
 **To record a site, install one of these instead**:
 [`agentrail-edge`](https://www.npmjs.com/package/agentrail-edge),
@@ -25,6 +25,57 @@ Start from the [repository README](https://github.com/agentrail-co/agentrail-js#
 and the [Journeys guide](https://www.agentrail.co/docs/guides/journeys).
 
 Before 1.0, a minor version (0.1 to 0.2) may change what the package offers.
+
+## Actor Trust
+
+On a server in any runtime with the Fetch API (a Worker, Vercel's edge,
+Deno, Bun; on Node, use [`agentrail-node`](https://www.npmjs.com/package/agentrail-node),
+which exports the same), ask Actor Trust who is signing up and what to do:
+
+```js
+import {
+  createTrustClient,
+  effectiveTrustAction,
+  formatAgentTrustResponse,
+} from 'agentrail-core';
+
+const trust = createTrustClient({ secretKey: env.AGENTRAIL_SECRET_KEY });
+
+const verdict = await trust.checkpoint({
+  surface: 'api',
+  checkpoint: 'signup',
+  email: 'ada@example.com',
+  incomingRequest: request,
+});
+const agentAnswer = formatAgentTrustResponse(verdict, {
+  claimUrl: 'https://app.example.com/claim',
+});
+if (agentAnswer !== null)
+  return Response.json(agentAnswer.body, { status: agentAnswer.status });
+```
+
+- `incomingRequest` gives the checkpoint the request's user agent, header
+  names, the page's actor token (the `agentrail_at` cookie
+  `agentrail-browser` keeps), an Agentrail Self-Test token, a CLI's
+  `x-agentrail-cli` header and MCP protocol version. Nothing empty or
+  malformed is sent.
+- The client's address is taken only from `request.ip`, `incomingRequest.ip`,
+  or, with `trustedProxyHeaders: true`, from `cf-connecting-ip`,
+  `x-forwarded-for` and `x-real-ip`. Turn that on only behind a proxy that
+  sets those headers and removes what callers sent.
+- A timeout (400 ms by default), a network failure, a 5xx, or a 200 that is
+  not a whole verdict lets the route go on: `degraded: true`,
+  `recommendedAction: 'allow'`, told to `onDegraded`. A key the API refuses
+  (401, 403) throws `TrustClientConfigError`: use the workspace's secret
+  key, on the server.
+- `effectiveTrustAction` is `'allow'` while the workspace observes (shadow
+  mode); `formatAgentTrustResponse` is the answer for a CLI, MCP or API
+  agent, null while allowed.
+- `mcpTrustFacts(initializeParams)` gives an `mcp_connected` checkpoint the
+  client's protocol version and capability names.
+- `verifyTrustWebhook(rawBody, headers, secrets)` checks an alert webhook's
+  `x-agentrail-trust-signature`. While a secret rotates, Agentrail signs with
+  both for 24 hours: pass both as a list.
 
 ## Licence
 

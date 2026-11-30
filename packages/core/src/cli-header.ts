@@ -68,6 +68,15 @@ export interface CliHeader {
   readonly evidence?: readonly string[] | undefined;
   /** The command, as its words were declared: `deploy create`. Never the arguments. */
   readonly command?: string | undefined;
+  /**
+   * The machine the CLI runs on, as 64 lowercase hex characters: SHA-256
+   * over a random id the CLI keeps on the machine and its session scope,
+   * so it is never a hardware id and two companies' CLIs never send one
+   * value. Written as `mid`, a member later than version 1: a reader that
+   * does not know it ignores it, and this one ignores one it cannot read,
+   * keeping the rest of the header.
+   */
+  readonly machineId?: string | undefined;
 }
 
 /** A header value this package will not write: a CLI's bug, not a request's. */
@@ -84,6 +93,7 @@ const SHORT_TEXT = text(64);
 const COMMAND = text(128);
 const RUN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 const SESSION = /^[0-9a-f]{32}$/u;
+const MACHINE = /^[0-9a-f]{64}$/u;
 const AGENT = /^[a-z0-9._-]{1,64}$/u;
 const VARIABLE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/u;
 const MAX_EVIDENCE = 8;
@@ -129,6 +139,8 @@ function problemOf(header: CliHeader): string | null {
     return 'evidence';
   if (header.command !== undefined && !COMMAND.test(header.command))
     return 'command';
+  if (header.machineId !== undefined && !MACHINE.test(header.machineId))
+    return 'machineId';
   return null;
 }
 
@@ -175,6 +187,8 @@ export function formatCliHeader(header: CliHeader): string {
       parameters: NO_PARAMETERS,
     });
   if (header.command !== undefined) members.set('cmd', string(header.command));
+  if (header.machineId !== undefined)
+    members.set('mid', string(header.machineId));
   return serializeDictionary(members);
 }
 
@@ -231,6 +245,8 @@ export function readCliHeader(value: string | null): CliHeader | null {
     !isMode(mode.value)
   )
     return null;
+  // Later than version 1: one that does not read is left out, not the header.
+  const machine = stringOf(members.get('mid'));
   const names = evidence?.items.map((name) =>
     name.value.kind === 'string' ? name.value.value : null,
   );
@@ -248,6 +264,8 @@ export function readCliHeader(value: string | null): CliHeader | null {
     agentVersion: stringOf(members.get('agentv')),
     evidence: names?.filter((name) => name !== null),
     command: stringOf(members.get('cmd')),
+    machineId:
+      machine !== undefined && MACHINE.test(machine) ? machine : undefined,
   };
   return problemOf(header) === null ? header : null;
 }

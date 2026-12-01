@@ -13,9 +13,8 @@ import {
  * the summary is what the token it mints is bound to.
  */
 
-// The thresholds below are the collector's own reading of the same frames
-// (Argus's driver rules, from FP-Agent and arXiv 2607.26935), so the
-// summary counts what the server would.
+// Thresholds mirror the server-side behavioural cadence checks so the
+// client summary matches what the collector computes from the same frames.
 
 /** A click with no button down this close before it was the keyboard's, not the pointer's. */
 const CLICK_PRESS_WINDOW_MS = 500;
@@ -28,8 +27,12 @@ const TELEPORT_WINDOW_MS = 1_000;
 const TELEPORT_JUMP_PX = 100;
 const TELEPORT_JUMP_MS = 50;
 const TELEPORT_CLICK_MS = 100;
-/** An inter-key gap longer than this is never typing (FP-Agent's 2,000 ms). */
+/** An inter-key gap longer than this is never typing. */
 const INTERKEY_CAP_MS = 2_000;
+/** Upper bound on stored keystroke samples per session so memory stays O(1). */
+const MAX_KEY_SAMPLES = 256;
+/** Compact the pointer-move ring buffer once this many expired entries sit at its head. */
+const MOVE_COMPACT_THRESHOLD = 64;
 /** How soon after a person's gesture a page's own widget answers it with an untrusted `input`. */
 const WIDGET_REACTION_MS = 100;
 /**
@@ -118,6 +121,7 @@ export function createCadence(): Cadence {
   let lastClick: { x: number; y: number } | null = null;
   let movesSinceClick = 0;
   let recentMoves: Move[] = [];
+  let recentMovesHead = 0;
 
   let keyPresses = 0;
   const pressedAt = new Map<number, number>();
@@ -140,6 +144,19 @@ export function createCadence(): Cadence {
   /** Actions since the last pause, each within the burst gap; null once the run broke. */
   let burstRun: number | null = null;
 
+  function pruneMoves(at: number) {
+    while (recentMovesHead < recentMoves.length) {
+      const oldest = recentMoves[recentMovesHead];
+      if (oldest === undefined || at - timeOf(oldest) <= TELEPORT_WINDOW_MS)
+        break;
+      recentMovesHead += 1;
+    }
+    if (recentMovesHead >= MOVE_COMPACT_THRESHOLD) {
+      recentMoves = recentMoves.slice(recentMovesHead);
+      recentMovesHead = 0;
+    }
+  }
+
   function onClick(frame: Extract<Frame, readonly ['ck', ...unknown[]]>) {
     const at = timeOf(frame);
     if (lastDownAt === null || at - lastDownAt > CLICK_PRESS_WINDOW_MS) return;
@@ -149,24 +166,29 @@ export function createCadence(): Cadence {
       Math.hypot(x - lastClick.x, y - lastClick.y) > SAME_SPOT_PX
     ) {
       clicks += 1;
-      const recent = recentMoves.filter(
-        (move) => timeOf(move) > at - TELEPORT_WINDOW_MS,
-      );
-      const jumped = recent.some((move, index) => {
-        const previous = recent[index - 1];
-        return (
+      pruneMoves(at);
+      let jumped = false;
+      for (let i = recentMovesHead + 1; i < recentMoves.length; i += 1) {
+        const previous = recentMoves[i - 1];
+        const move = recentMoves[i];
+        if (
           previous !== undefined &&
+          move !== undefined &&
           at - timeOf(move) <= TELEPORT_CLICK_MS &&
           timeOf(move) - timeOf(previous) < TELEPORT_JUMP_MS &&
           Math.hypot(move[2] - previous[2], move[3] - previous[3]) >
             TELEPORT_JUMP_PX
-        );
-      });
+        ) {
+          jumped = true;
+          break;
+        }
+      }
       if (movesSinceClick < MIN_MOVES_BEFORE_CLICK || jumped) teleports += 1;
     }
     lastClick = { x, y };
     movesSinceClick = 0;
     recentMoves = [];
+    recentMovesHead = 0;
   }
 
   function onAction(at: number) {
@@ -191,9 +213,7 @@ export function createCadence(): Cadence {
           if (frame[4] === 0) dispatchedMoves += 1;
           movesSinceClick += 1;
           recentMoves.push(frame);
-          recentMoves = recentMoves.filter(
-            (move) => at - timeOf(move) <= TELEPORT_WINDOW_MS,
-          );
+          pruneMoves(at);
           return;
         case 'md':
           lastDownAt = at;
@@ -210,7 +230,11 @@ export function createCadence(): Cadence {
           pressedTargets.add(frame[1]);
           firstEntryAt ??= at;
           if (lastUp !== null) {
-            if (at - lastUp <= INTERKEY_CAP_MS) interkey.push(at - lastUp);
+            if (
+              at - lastUp <= INTERKEY_CAP_MS &&
+              interkey.length < MAX_KEY_SAMPLES
+            )
+              interkey.push(at - lastUp);
             lastUp = null;
           }
           const [, , press, repeat] = frame;
@@ -223,7 +247,7 @@ export function createCadence(): Cadence {
         case 'ku': {
           const down = pressedAt.get(frame[2]);
           if (down !== undefined) {
-            hold.push(at - down);
+            if (hold.length < MAX_KEY_SAMPLES) hold.push(at - down);
             pressedAt.delete(frame[2]);
           }
           lastUp = at;

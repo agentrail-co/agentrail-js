@@ -29,9 +29,9 @@ describe('the machine id', () => {
     expect(scopedMachineId('not an id', 'acme')).toBeUndefined();
   });
 
-  // Fails if someone stops putting the machine id on the header: the edge
-  // and the server SDKs would have none to give Actor Trust.
-  it('goes on every request a run makes, where the system keeps one', async () => {
+  // Fails if someone stops putting a stable machine id on requests without
+  // writing to $HOME or spawning OS subprocesses.
+  it('goes on every request a run makes, derived in-process', async () => {
     const api = await startApi();
     const sdk = instrument({
       name: 'acme',
@@ -40,13 +40,9 @@ describe('the machine id', () => {
     });
     await fetch(`${api.origin}/v1`);
     sdk.close();
-    const errors: Error[] = [];
-    const expected = machineIdOf(process.platform, 'acme', (error) => {
-      errors.push(error);
-    });
-    expect(errors).toEqual([]);
+    const expected = machineIdOf(process.platform, 'acme');
+    expect(expected).toMatch(/^[0-9a-f]{64}$/u);
     expect(api.headers()[0]?.machineId).toBe(expected);
-    // On the machines this runs on (Linux CI, macOS), the system keeps one.
-    expect(systemMachineId(process.platform, () => undefined)).toBeDefined();
+    expect(systemMachineId(process.platform)).toBeDefined();
   });
 });

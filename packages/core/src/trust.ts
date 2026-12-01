@@ -5,9 +5,8 @@ import { SELF_TEST_HEADER, selfTestTokenOf } from './self-test.js';
  * Actor Trust from a customer's server: one call to
  * `POST <endpoint>/v1/trust/checkpoints` at a moment that matters (a signup,
  * a free tier claimed, an API key or an MCP connection made), answered with
- * who the caller is and what the route should do. The wire shapes are
- * Argus's (`trustCheckpointRequestSchema` and `trustCheckpointResponseSchema`
- * in its contracts), kept here without importing them.
+ * who the caller is and what the route should do. The wire shapes match the
+ * Agentrail Actor Trust checkpoint API (`POST /v1/trust/checkpoints`).
  *
  * The call never stands between a person and the customer's product: a
  * timeout, a network failure, a 5xx, or an answer that is not a whole
@@ -159,6 +158,8 @@ export interface TrustCheckpointInput {
    * from it; what `request` names wins over what is read.
    */
   incomingRequest?: TrustIncomingRequest;
+  /** Per-call override for `TrustClientOptions.trustedProxyHeaders`. */
+  trustedProxyHeaders?: boolean;
   request?: TrustRequestFacts;
   behaviour?: {
     toolCallsCount?: number;
@@ -452,11 +453,14 @@ function requestFactsOf(
 /** The checkpoint's body: `incomingRequest` read into it, what the caller named winning. */
 function bodyOf(
   input: TrustCheckpointInput,
-  trustedProxyHeaders: boolean,
-): Omit<TrustCheckpointInput, 'incomingRequest'> {
-  const { incomingRequest, ...rest } = input;
+  defaultTrustedProxyHeaders: boolean,
+): Omit<TrustCheckpointInput, 'incomingRequest' | 'trustedProxyHeaders'> {
+  const { incomingRequest, trustedProxyHeaders, ...rest } = input;
   if (incomingRequest === undefined) return rest;
-  const read = requestFactsOf(incomingRequest, trustedProxyHeaders);
+  const read = requestFactsOf(
+    incomingRequest,
+    trustedProxyHeaders ?? defaultTrustedProxyHeaders,
+  );
   const request = { ...read.facts, ...rest.request };
   const actorToken = rest.actorToken ?? read.actorToken;
   const selfTestToken = rest.selfTestToken ?? read.selfTestToken;
@@ -661,6 +665,7 @@ export function createTrustClient(options: TrustClientOptions): TrustClient {
             'content-type': 'application/json',
           },
           body,
+          redirect: 'manual',
           signal: AbortSignal.timeout(timeoutMs),
         });
         if (response.status === 401 || response.status === 403) {

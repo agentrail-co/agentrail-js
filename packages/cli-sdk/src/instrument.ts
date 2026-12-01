@@ -248,7 +248,7 @@ export function instrumentCli(options: CliSdkOptions): CliSdk {
   /** The machine's id, read on the first request: a CLI that makes none reads nothing of the machine. */
   let machine: { id: string | undefined } | undefined;
   const machineNow = (): string | undefined => {
-    machine ??= { id: machineIdOf(process.platform, scope, onError) };
+    machine ??= { id: machineIdOf(process.platform, scope) };
     return machine.id;
   };
 

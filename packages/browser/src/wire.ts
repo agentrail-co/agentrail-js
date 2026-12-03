@@ -16,6 +16,34 @@ export interface BrowserCall {
   readonly events: readonly AgentrailEvent[];
   readonly behaviour: readonly FrameBatch[];
   readonly fingerprints: readonly Fingerprint[];
+  /** What the call tells Actor Trust; absent where it has nothing to tell. */
+  readonly trust?: BrowserTrust;
+}
+
+/** The cadence summary a submit's call carries (`browserCall.trust.cadence`). */
+export interface TrustCadence {
+  readonly modality: 'mouse' | 'touch' | 'pen' | 'keyboard' | 'unknown';
+  readonly clicks: number;
+  readonly teleportClicks: number;
+  readonly pointerMoves: number;
+  readonly dispatchedMoveShare: number;
+  readonly keyPresses: number;
+  readonly interkeyMedianMs: number | null;
+  readonly holdMedianMs: number | null;
+  readonly scriptedFields: number;
+  readonly formFillMs: number | null;
+  readonly zeroExploration: boolean;
+  readonly llmPauseBurstRatio: number;
+  readonly webmcpToolExecuted?: boolean;
+}
+
+/** What a browser call tells Actor Trust (`browserCall.trust`). */
+export interface BrowserTrust {
+  /** The page-load token a submit finalizes. */
+  readonly baseToken?: string;
+  readonly cadence?: TrustCadence;
+  /** An Agentrail Self-Test run's token, from the page's address. */
+  readonly selfTestToken?: string;
 }
 
 /** Raw behaviour, a page's frames at a time. */

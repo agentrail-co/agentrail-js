@@ -20,6 +20,7 @@ import {
   type OclifPrerun,
 } from './commands.js';
 import { watchRequests } from './requests.js';
+import { machineIdOf } from './machine.js';
 import { LocalSession, sessionKey, stateFolders } from './session.js';
 
 export interface CliSdkOptions {
@@ -244,6 +245,13 @@ export function instrumentCli(options: CliSdkOptions): CliSdk {
     return session;
   };
 
+  /** The machine's id, read on the first request: a CLI that makes none reads nothing of the machine. */
+  let machine: { id: string | undefined } | undefined;
+  const machineNow = (): string | undefined => {
+    machine ??= { id: machineIdOf(process.platform, scope) };
+    return machine.id;
+  };
+
   const skipped = (origin: string): void => {
     debug?.(`no header for ${origin}: not one of the origins.`);
   };
@@ -265,6 +273,7 @@ export function instrumentCli(options: CliSdkOptions): CliSdk {
       agentVersion: agent?.version,
       evidence: evidence.length === 0 ? undefined : evidence,
       command,
+      machineId: machineNow(),
     });
     debug?.(`x-agentrail-cli for ${origin}: ${value}`);
     return value;

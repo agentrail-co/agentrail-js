@@ -22,6 +22,13 @@ A request from a CLI that uses
 which command an agent ran, in which run and session. The edge records it
 on the request's step, with the session as a keyed hash in place of the
 visit cookie a CLI never sends back, and passes the header on to your origin.
+Its `mid`, the CLI's machine id, goes on the step too, for Actor Trust.
+
+A request carrying an Agentrail Self-Test token (the `x-agentrail-self-test`
+header, or the `agentrail_self_test` or `agentrail_test` query parameter)
+is recorded as the test run's. The request reaches your origin as it came,
+the token, the page's `agentrail_at` actor-token cookie and the CLI header
+with it, for your server's Actor Trust checkpoint to read.
 
 ## Install
 

@@ -1,5 +1,6 @@
 import { newId } from 'agentrail-core';
 
+import { createCadence, type Cadence } from './cadence.js';
 import {
   KEY_CLASSES,
   POINTER_TYPES,
@@ -47,6 +48,8 @@ export interface BehaviourContext {
 export interface Behaviour {
   /** Hands over what is buffered, as a batch of the page it happened on. */
   flush(): void;
+  /** The tab's cadence so far, every frame recorded counted. */
+  readonly cadence: Cadence;
   stop(): void;
 }
 
@@ -84,6 +87,7 @@ export function recordBehaviour(
   const { document } = window;
   let frames: Frame[] = [];
   let framesPage = context.page();
+  const cadence = createCadence();
 
   // Elements by number, in order of first use; the document is 0.
   const numbers = new WeakMap<EventTarget, number>();
@@ -140,6 +144,7 @@ export function recordBehaviour(
       framesPage = page;
     }
     frames.push(frame);
+    cadence.frame(frame);
     if (frames.length >= BATCH_FRAMES) flush();
   }
 
@@ -334,6 +339,7 @@ export function recordBehaviour(
 
   return {
     flush,
+    cadence,
     stop() {
       for (const [target, type, listener, options] of listeners)
         target.removeEventListener(type, listener, options);

@@ -126,6 +126,33 @@ function canvas2d(document: Document): CanvasRenderingContext2D | null {
   return canvas.getContext('2d');
 }
 
+/** Basic WebGL vendor and renderer strings (including unmasked GPU when exposed). */
+function webGlBasics(document: Document): Record<string, string> | undefined {
+  const canvas = document.createElement('canvas');
+  if (typeof canvas.getContext !== 'function') return undefined;
+  const gl = (canvas.getContext('webgl') ??
+    canvas.getContext('experimental-webgl')) as WebGLRenderingContext | null;
+  if (gl === null) return undefined;
+  const readStr = (param: number): string | undefined => {
+    const v: unknown = gl.getParameter(param);
+    return typeof v === 'string' && v.length > 0 ? v : undefined;
+  };
+  const vendor = readStr(gl.VENDOR);
+  const renderer = readStr(gl.RENDERER);
+  const debug = gl.getExtension('WEBGL_debug_renderer_info');
+  const vendorUnmasked =
+    debug === null ? undefined : readStr(debug.UNMASKED_VENDOR_WEBGL);
+  const rendererUnmasked =
+    debug === null ? undefined : readStr(debug.UNMASKED_RENDERER_WEBGL);
+  const out: Record<string, string> = {
+    ...(vendor === undefined ? {} : { vendor }),
+    ...(renderer === undefined ? {} : { renderer }),
+    ...(vendorUnmasked === undefined ? {} : { vendorUnmasked }),
+    ...(rendererUnmasked === undefined ? {} : { rendererUnmasked }),
+  };
+  return Object.keys(out).length === 0 ? undefined : out;
+}
+
 function widthOf(context: CanvasRenderingContext2D, family: string): number {
   context.font = `${PROBE_SIZE} ${family}`;
   return context.measureText(PROBE_TEXT).width;
@@ -336,6 +363,7 @@ export async function readFingerprint(
     })),
     math: component(math),
     fontPreferences: component(() => fontPreferences(document)),
+    webGlBasics: component(() => webGlBasics(document)),
     webdriver: component(() => navigator.webdriver),
     window: component(() => [
       window.outerWidth,

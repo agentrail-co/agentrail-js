@@ -64,6 +64,34 @@ and `onError` is told. A closing
 page sends a payload still on its way as a beacon, cut to fit 30,000 bytes and
 flagged as truncated.
 
+### Actor Trust
+
+The collector answers the script's calls with an actor token, which the
+script keeps in a first-party `agentrail_at` cookie (on
+`sessionCookieDomain` when you set it): your server's Actor Trust checkpoint
+reads it from the signup request. With `behaviour: true`, call `getToken()`
+as a form is submitted: it sends a summary of how the page was used
+(clicks with and without a pointer path, mouse moves the browser did not
+coalesce, typing timings, fields filled by a script; counts and medians,
+never a key or a value) with the page-load token, and resolves with the
+token the collector finalized, within 300 ms by default. It never rejects:
+
+```js
+const agentrail = start({ key: 'ajp_…', collector: '…', behaviour: true });
+
+form.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const actorToken = await agentrail.getToken();
+  await fetch('/signup', {
+    method: 'POST',
+    body: JSON.stringify({ ...fields, actorToken }),
+  });
+});
+```
+
+A page opened with `?agentrail_self_test=` (or `?agentrail_test=`) from an
+Agentrail Self-Test marks every call of its tab as the test run's.
+
 ## Documentation
 
 | Topic                                                    | Guide                                                                                                                |

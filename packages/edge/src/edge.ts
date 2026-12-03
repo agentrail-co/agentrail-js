@@ -2,6 +2,8 @@ import {
   CLI_HEADER,
   createCollector,
   readCliHeader,
+  SELF_TEST_HEADER,
+  selfTestTokenOf,
   TRACE_HANDOFF_HEADER,
   signTraceHandoff,
   traceHandoffTarget,
@@ -44,7 +46,13 @@ import { MARKER_PARAMETER, markLinks, type MarkedHosts } from './links.js';
  *   classifier of who the caller is: the `Accept`, the caller's header names
  *   and `Accept-Encoding`, and fetch metadata, the
  *   platform's word on the network and its verified bots, and a Web Bot
- *   Auth signature checked against the keys the agent publishes.
+ *   Auth signature checked against the keys the agent publishes;
+ * - for Actor Trust, an Agentrail Self-Test run's token, from the
+ *   `x-agentrail-self-test` header or the `agentrail_self_test` (or
+ *   `agentrail_test`) query parameter, and a CLI's machine id from its
+ *   `x-agentrail-cli` header. The request reaches the origin unchanged,
+ *   its `agentrail_at` cookie and CLI header with it, for the server SDK's
+ *   checkpoint to read.
  *
  * The events go to the collector after the answer, through the platform's
  * `waitUntil`, so recording never slows a request. Requests one edge answers
@@ -516,6 +524,9 @@ export function createEdge(options: EdgeOptions): Edge {
         agentVersion: header.agentVersion ?? null,
         evidence: header.evidence ?? [],
         sdkVersion: header.sdkVersion,
+        ...(header.machineId === undefined
+          ? {}
+          : { machineId: header.machineId }),
       },
       session: `cli:${hash}:${String(Math.floor(start / DAY_MS))}`,
     };
@@ -544,6 +555,11 @@ export function createEdge(options: EdgeOptions): Edge {
     const actingUserId = principal?.actingUserId ?? null;
     const signature = await verify(request);
     const cli = await cliOf(request, input.start);
+    // A Self-Test run's token, as the request carried it: never an empty one.
+    const selfTestToken = selfTestTokenOf(
+      url,
+      request.headers.get(SELF_TEST_HEADER),
+    );
     const { signals } = input;
     return {
       schemaVersion: 1,
@@ -633,6 +649,7 @@ export function createEdge(options: EdgeOptions): Edge {
             },
       registration: null,
       ...(cli === null ? {} : { cli: cli.facts }),
+      ...(selfTestToken === undefined ? {} : { selfTestToken }),
       markers: {
         served:
           observed.served === null

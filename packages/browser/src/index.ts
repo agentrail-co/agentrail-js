@@ -2,6 +2,8 @@ import {
   newId,
   newSpanId,
   newTraceId,
+  readSelfTestToken,
+  selfTestTokenOf,
   sessionCookie,
   VERSION,
   type AgentrailEvent,
@@ -15,11 +17,18 @@ import {
   type Recorder,
 } from './events.js';
 import { traceFetch, traceXhr } from './fetch.js';
-import { doneOnTab, nowOf, sessionOf, tabOf } from './session.js';
+import { doneOnTab, keptOnTab, nowOf, sessionOf, tabOf } from './session.js';
 import { createPayloads, payloadsEndpoint } from './payloads.js';
 import { createTransport } from './transport.js';
+import { createActorTokens, isSecure } from './trust.js';
+import type { Cadence } from './cadence.js';
 import { traceTools, type ToolContext } from './webmcp.js';
-import { BROWSER_EVENT_KINDS, type Fingerprint, type Page } from './wire.js';
+import {
+  BROWSER_EVENT_KINDS,
+  type BrowserTrust,
+  type Fingerprint,
+  type Page,
+} from './wire.js';
 
 /**
  * The Agentrail browser script: on a customer's pages, the steps a person or
@@ -52,6 +61,8 @@ export {
   type Frame,
   type FrameBatch,
   type FrameType,
+  type BrowserTrust,
+  type TrustCadence,
 } from './wire.js';
 
 /** The script was started twice on one page: the second would double every step. */
@@ -128,6 +139,17 @@ export interface BrowserOptions {
 export interface Agentrail {
   /** Settles once the behaviour recorder runs and the fingerprint is queued. */
   readonly ready: Promise<void>;
+  /**
+   * The actor token for a checkpoint, to call as a form is submitted. With
+   * behaviour on, it sends what is queued with the page's cadence and the
+   * page-load token, and resolves with the token the collector answers
+   * with, also kept in the `agentrail_at` cookie the site's server reads;
+   * without behaviour, or once stopped, it sends nothing. Where no fresh
+   * token came within `timeoutMs` (300 by default) it resolves with the
+   * last token kept, or null. It never rejects: a failure goes to `onError`
+   * and the form goes on.
+   */
+  getToken(options?: { readonly timeoutMs?: number }): Promise<string | null>;
   /** Sends what is queued now, as a fetch. */
   flush(): void;
   /** Stops recording, restores what was wrapped, and sends what is queued. */
@@ -161,6 +183,18 @@ export function start(options: BrowserOptions): Agentrail {
     session: sessionOf(document, cookie),
     userAgent: navigator.userAgent,
   };
+  // A Self-Test run's token, from this page's address or an earlier page's on the tab.
+  const selfTestToken = readSelfTestToken(
+    keptOnTab(
+      window,
+      'agentrail_self_test',
+      selfTestTokenOf(new URL(window.location.href), null),
+    ),
+  );
+  const tokens = createActorTokens(document, {
+    domain: options.sessionCookieDomain,
+    secure: isSecure(window),
+  });
   const firstParty = new Set([
     window.location.origin,
     ...(options.firstParty ?? []).map((origin) => new URL(origin).origin),
@@ -199,8 +233,14 @@ export function start(options: BrowserOptions): Agentrail {
     beforeSend: () => {
       beforeSend();
     },
+    selfTestToken,
+    onTrustToken: (token, kind) => {
+      tokens.keep(token, kind);
+    },
   });
+  let cadence: Cadence | null = null;
   const record = (event: AgentrailEvent) => {
+    if (event.kind === BROWSER_EVENT_KINDS.toolExecuted) cadence?.toolRan();
     transport.event(event);
   };
   const capture = options.capturePayloads;
@@ -222,6 +262,7 @@ export function start(options: BrowserOptions): Agentrail {
     capture === undefined || payloads === null
       ? undefined
       : (event, run) => {
+          cadence?.toolRan();
           let payload: {
             request: string | null;
             response: string | null;
@@ -343,6 +384,7 @@ export function start(options: BrowserOptions): Agentrail {
           beforeSend = () => {
             behaviour.flush();
           };
+          cadence = behaviour.cadence;
           undo.push(() => {
             behaviour.stop();
           });
@@ -394,6 +436,18 @@ export function start(options: BrowserOptions): Agentrail {
     ready: Promise.all([behaviourReady, fingerprintReady]).then(
       () => undefined,
     ),
+    async getToken(tokenOptions) {
+      if (stopped || cadence === null) return tokens.latest ?? null;
+      const trust: Omit<BrowserTrust, 'selfTestToken'> = {
+        ...(tokens.base === undefined ? {} : { baseToken: tokens.base }),
+        cadence: cadence.summary(now()),
+      };
+      const token = await transport.submit(
+        trust,
+        tokenOptions?.timeoutMs ?? 300,
+      );
+      return token ?? tokens.latest ?? null;
+    },
     flush() {
       transport.send('fetch');
     },

@@ -573,6 +573,51 @@ describe('the edge', () => {
     expect(forwarded[0]?.headers.get('x-agentrail-cli')).toBe(header.value);
   });
 
+  // Fails if someone stops reading a CLI's machine id, or lets it off the
+  // event: Actor Trust would never see one machine's many signups.
+  it("records a CLI's machine id, as the collector takes it", async () => {
+    const { send, events } = edgeBefore(() => new Response('{}'));
+    const machineId = 'c'.repeat(64);
+    await send(
+      new Request(`https://${APP}/v1/deployments`, {
+        headers: {
+          'x-agentrail-cli': `${CLI_HEADER_CONTRACT.vectors.header.value}, mid="${machineId}"`,
+        },
+      }),
+    );
+    expect(events[0]?.cli?.machineId).toBe(machineId);
+  });
+
+  // Fails if someone stops reading a Self-Test run's token, reads an empty
+  // one (which the collector refuses, and the whole call with it), or takes
+  // the token or the actor cookie off what the origin is sent (its server
+  // SDK's checkpoint reads both).
+  it("records a Self-Test run's token, never an empty one, and passes the request on whole", async () => {
+    const { send, events, forwarded } = edgeBefore(() => new Response('ok'));
+    await send(
+      new Request(`https://${APP}/signup?agentrail_self_test=st.1.n.m`, {
+        headers: { cookie: 'agentrail_at=tok.abc' },
+      }),
+    );
+    await send(
+      new Request(`https://${APP}/signup?agentrail_test=st.2.n.m`, {
+        headers: { 'x-agentrail-self-test': 'st.3.n.m' },
+      }),
+    );
+    await send(new Request(`https://${APP}/signup?agentrail_self_test=`));
+    expect(events.map((event) => event.selfTestToken)).toEqual([
+      'st.1.n.m',
+      'st.3.n.m',
+      undefined,
+    ]);
+    expect(forwarded[0]?.url).toBe(
+      `https://${APP}/signup?agentrail_self_test=st.1.n.m`,
+    );
+    expect(forwarded[0]?.headers.get('cookie')).toContain(
+      'agentrail_at=tok.abc',
+    );
+  });
+
   // Fails if someone lets a throwing identify lose the request's event, or
   // hides the site's failure: no one would know its check is broken.
   it("records the request without a principal when the site's identify throws, and tells onError", async () => {

@@ -4,4 +4,4 @@
  * own in every call. `test/version.test.ts` holds it to every package's
  * manifest.
  */
-export const VERSION = '0.5.1';
+export const VERSION = '0.6.0';

@@ -85,8 +85,16 @@ if (agentAnswer !== null)
 
 Use `client.getGrant(accountId, { accountKind: 'org' })` for a standing
 organization decision. The default kind is `user`. Set `bypassCache: true`
-to revalidate immediately. A transient failure can return a cached grant
-with `fromCache: true`.
+to revalidate immediately. A grant is kept as long as Agentrail's
+`Cache-Control` and `Age` allow (`no-store` keeps nothing, `no-cache`
+revalidates every time), never longer than `grantTtlMs` (30 seconds by
+default); a `304` refreshes its ETag and freshness.
+
+A read that fails is always `degraded: true`, never a confirmed grant. After
+a transient failure (a timeout, the network, a 408, 429 or 5xx) it carries
+the last grant Agentrail returned, with `fromCache: true`, while that is
+younger than `grantStaleTtlMs` (5 minutes by default); otherwise, and after
+any other failure, `grant: null`.
 
 After verifying a webhook with `verifyTrustWebhook`, parse its body with
 `parseTrustGrantRevokedWebhook` and pass the event's `accountHash` to
@@ -95,4 +103,12 @@ After verifying a webhook with `verifyTrustWebhook`, parse its body with
 
 Set `replayPending: true` to keep transiently failed checkpoints in memory
 with their original idempotency keys. Call `client.flushPendingReplays()`
-to retry them. The queue holds up to 256 bodies by default.
+to retry them. The queue holds up to 256 bodies by default. A body older
+than 23 hours is dropped unsent: Agentrail remembers an idempotency key for
+24, and a later replay would be scored as a new checkpoint.
+
+`createTrustClient` returns an `ActorTrustClient`, which extends
+`TrustClient`. `TrustClient` itself is `checkpoint` alone, so an adapter or
+test double written for it still fits. An answer longer than 256 KiB is not
+read (`invalid_response`), and one that is not JSON is reported without
+quoting it (`invalid_json`).

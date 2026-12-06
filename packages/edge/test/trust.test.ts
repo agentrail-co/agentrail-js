@@ -102,6 +102,61 @@ describe('the edge trust gate', () => {
     }
   });
 
+  // Fails if someone verifies the rewritten request again: an agent signs
+  // the public authority, so every signed agent behind a gateway that
+  // rewrites to its origin would lose its verified operator.
+  it('checks the signature against the configured public authority', async () => {
+    const now = 1_790_000_000;
+    const agent = 'https://signer.openai.com';
+    const pair = await crypto.subtle.generateKey({ name: 'Ed25519' }, true, [
+      'sign',
+      'verify',
+    ]);
+    const jwk = await crypto.subtle.exportKey('jwk', pair.publicKey);
+    const keyid = createHash('sha256')
+      .update(JSON.stringify({ crv: 'Ed25519', kty: 'OKP', x: jwk.x }))
+      .digest('base64url');
+    const params = `("@authority" "signature-agent";key="sig");created=${String(now)};expires=${String(now + 60)};keyid="${keyid}";tag="web-bot-auth"`;
+    const base = `"@authority": public.example.com\n"signature-agent";key="sig": "${agent}"\n"@signature-params": ${params}`;
+    const signature = await crypto.subtle.sign(
+      'Ed25519',
+      pair.privateKey,
+      new TextEncoder().encode(base),
+    );
+    const gate = createTrustEdgeGate({
+      workspaceId: 'c73a76a3-a792-4654-afec-5d77e258c199',
+      authority: 'public.example.com',
+      edgeAttestationSecret: 'example-secret',
+      now: () => now * 1000,
+      fetch: () =>
+        Promise.resolve(
+          Response.json(
+            { keys: [jwk] },
+            {
+              headers: {
+                'content-type':
+                  'application/http-message-signatures-directory+json',
+              },
+            },
+          ),
+        ),
+    });
+    const result = await gate(
+      new Request('https://origin.example.com/signup', {
+        headers: {
+          'signature-agent': `sig="${agent}"`,
+          'signature-input': `sig=${params}`,
+          signature: `sig=:${Buffer.from(signature).toString('base64')}:`,
+        },
+      }),
+    );
+    const [payload = ''] =
+      result.get('x-agentrail-edge-attestation')?.split('.') ?? [];
+    expect(
+      JSON.parse(Buffer.from(payload, 'base64url').toString()),
+    ).toMatchObject({ authority: 'public.example.com', operator: 'openai' });
+  });
+
   it('leaves room for edge clock skew and omits invalid client IPs', async () => {
     const serverNow = 100;
     const workspaceId = 'c73a76a3-a792-4654-afec-5d77e258c199';

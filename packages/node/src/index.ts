@@ -24,6 +24,7 @@ export {
   formatAgentTrustResponse,
   mcpTrustFacts,
   verifyTrustWebhook,
+  type ActorTrustClient,
   type AgentTrustGuidanceResponse,
   type AgentTrustResponseOptions,
   type TrustCheckpointInput,

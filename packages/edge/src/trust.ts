@@ -29,12 +29,19 @@ function operatorOf(agent: string): string | undefined {
 
 export interface TrustEdgeOptions extends SignatureVerifierOptions {
   readonly workspaceId: string;
-  /** Trusted authority override for deployments that rewrite the request URL. */
+  /**
+   * The public authority (`host[:port]`) the agent sent the request to, for
+   * a deployment that rewrites the request URL before this gate sees it. The
+   * Web Bot Auth signature's `@authority` and `@target-uri` are checked
+   * against it, and the attestation names it. Better still, call the gate
+   * with the original public request, before any origin rewrite.
+   */
   readonly authority?: string;
   /**
-   * Raw workspace key bytes or a UTF-8 secret for Agentrail-operated edge
-   * gateways only. Keep platform attestation keys out of customer tenants.
-   * Omit this option to forward the original trust headers without attesting.
+   * The deployment's edge attestation signing key, which Agentrail derives
+   * on its side: never a workspace's secret API key. For Agentrail-operated
+   * edge gateways only; keep it out of customer tenants. Omit this option to
+   * forward the original trust headers without attesting.
    */
   readonly edgeAttestationSecret?: string | Uint8Array<ArrayBuffer>;
 }
@@ -90,8 +97,16 @@ export function createTrustEdgeGate(options: TrustEdgeOptions) {
   ): Promise<Headers> => {
     const headers = extractEdgeTrustHeaders(request);
     if (secret === undefined) return headers;
-    const signed = await verify(request);
-    const authority = options.authority ?? new URL(request.url).host;
+    const url = new URL(request.url);
+    const authority = options.authority ?? url.host;
+    // The agent signed the public request: `@authority` and `@target-uri`
+    // are checked against the authority it was sent to, not a rewritten one.
+    url.host = authority;
+    const signed = await verify({
+      method: request.method,
+      url: url.href,
+      headers: request.headers,
+    });
     const operator =
       signed?.outcome === 'verified' ? operatorOf(signed.agent) : undefined;
     const expiresAt = Math.floor(now() / 1000) + 30;

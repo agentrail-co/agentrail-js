@@ -1,6 +1,6 @@
 import { createHmac } from 'node:crypto';
 
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   TrustClientConfigError,
@@ -10,6 +10,10 @@ import {
   mcpTrustFacts,
   selfTestTokenOf,
   verifyTrustWebhook,
+  TrustResponseJsonError,
+  TrustResponseTooLargeError,
+  type TrustCheckpointOutcome,
+  type TrustClient,
   type TrustDegradedReason,
 } from '../src/index.js';
 
@@ -461,5 +465,118 @@ describe('checkpoint wire and replay', () => {
     }
     await client.flushPendingReplays();
     expect(bodies.slice(257)).toEqual(bodies.slice(1, 257));
+  });
+});
+
+describe('a checkpoint answer read with care', () => {
+  // Fails if someone parses the body with `response.json()` again: V8's
+  // SyntaxError quotes the body, and the default logger prints it.
+  it('reports a body that is not JSON without quoting it', async () => {
+    const errors: Error[] = [];
+    const client = createTrustClient({
+      secretKey: 'sk_test_example',
+      fetch: () =>
+        Promise.resolve(
+          new Response('{"token": sk_live_example_leak}', { status: 200 }),
+        ),
+      onDegraded: (_reason, error) => {
+        errors.push(error);
+      },
+    });
+    await expect(client.checkpoint(SIGNUP)).resolves.toMatchObject({
+      degraded: true,
+    });
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toBeInstanceOf(TrustResponseJsonError);
+    expect(errors[0]?.message).not.toContain('sk_live_example_leak');
+  });
+
+  // Fails if someone reads a verdict whole: a misbehaving proxy could hold
+  // any amount of the server's memory per signup.
+  it('stops reading a verdict past 256 KiB, declared or streamed', async () => {
+    const padded = JSON.stringify(VERDICT) + ' '.repeat(256 * 1024);
+    const chunk = new TextEncoder().encode(' '.repeat(64 * 1024));
+    let pulled = 0;
+    const streamed = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulled += 1;
+        controller.enqueue(chunk);
+      },
+    });
+    for (const answer of [
+      () =>
+        new Response(padded, {
+          headers: { 'content-length': String(padded.length) },
+        }),
+      () => new Response(padded),
+      () => new Response(streamed),
+    ]) {
+      const errors: Error[] = [];
+      const client = createTrustClient({
+        secretKey: 'sk_test_example',
+        fetch: () => Promise.resolve(answer()),
+        onDegraded: (reason, error) => {
+          expect(reason).toBe('invalid_response');
+          errors.push(error);
+        },
+      });
+      await expect(client.checkpoint(SIGNUP)).resolves.toMatchObject({
+        degraded: true,
+        recommendedAction: 'allow',
+      });
+      expect(errors[0]).toBeInstanceOf(TrustResponseTooLargeError);
+    }
+    expect(pulled).toBeLessThanOrEqual(6);
+  });
+});
+
+describe('the replay queue', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  // Fails if someone keeps replays without an age: one resent after
+  // Agentrail forgot its idempotency key (24 h) is scored a second time.
+  it('drops a replay older than 23 hours unsent', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    let offline = true;
+    const { client, bodies } = clientAnswering(
+      () =>
+        offline ? new Response(null, { status: 503 }) : Response.json(VERDICT),
+      { replayPending: true },
+    );
+    await client.checkpoint({ ...SIGNUP, principalId: 'old' });
+    vi.advanceTimersByTime(2 * 60 * 60 * 1000);
+    await client.checkpoint({ ...SIGNUP, principalId: 'young' });
+    vi.advanceTimersByTime(21 * 60 * 60 * 1000 + 1);
+    offline = false;
+    await client.flushPendingReplays();
+    expect(bodies.map(({ principalId }) => principalId)).toEqual([
+      'old',
+      'young',
+      'young',
+    ]);
+    await client.flushPendingReplays();
+    expect(bodies).toHaveLength(3);
+  });
+});
+
+describe('the TrustClient interface', () => {
+  // Fails typecheck if someone widens TrustClient again: an adapter or a
+  // test double written for checkpoint alone would stop compiling.
+  it('is still met by a checkpoint-only adapter', async () => {
+    const outcome = {
+      ...VERDICT,
+      degraded: false,
+    } satisfies TrustCheckpointOutcome;
+    const adapter: TrustClient = {
+      checkpoint: () => Promise.resolve(outcome),
+    };
+    const created: TrustClient = createTrustClient({
+      secretKey: 'sk_test_example',
+      fetch: () => Promise.resolve(Response.json(VERDICT)),
+    });
+    for (const client of [adapter, created])
+      await expect(client.checkpoint(SIGNUP)).resolves.toEqual(outcome);
   });
 });

@@ -89,8 +89,14 @@ prepares headers for the origin. It preserves Web Bot Auth signatures,
 `X-Agentrail-Self-Test`, and the `agentrail_at` cookie and strips inbound
 edge attestations.
 
-Agentrail-operated gateways can configure a workspace
-`edgeAttestationSecret` to verify Web Bot Auth locally and sign a
-30-second proof. Keep platform attestation keys out of customer tenants.
-The optional `authority` sets the public authority when the gateway
-rewrites the request URL.
+Call the gate with the original public request, before any rewrite to
+the origin's URL: a Web Bot Auth signature covers the `@authority` (or
+`@target-uri`) the agent sent it to, and a rewritten host no longer
+matches it. When the platform hands the gate a request that is already
+rewritten, set `authority` to the public `host[:port]`; the signature is
+then checked against it, and the attestation names it.
+
+Agentrail-operated gateways can set `edgeAttestationSecret` to verify Web
+Bot Auth locally and sign a 30-second proof. It is the deployment's edge
+attestation signing key, which Agentrail derives on its side, not a
+workspace's secret API key. Keep it out of customer tenants.

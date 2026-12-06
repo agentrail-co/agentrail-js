@@ -1,3 +1,8 @@
+import {
+  readTrustJson,
+  TrustResponseJsonError,
+  TrustResponseTooLargeError,
+} from './trust-body.js';
 import { timedOut } from './trust-timeout.js';
 import type { TrustAccountKind } from './trust-grants.js';
 import { newId } from './id.js';
@@ -299,11 +304,27 @@ export interface TrustClientOptions {
   readonly secretKey: string;
   /** How long the call may take before the route goes on without it; 400 ms by default. */
   readonly timeoutMs?: number;
-  /** Opt in to retaining transiently failed checkpoint bodies in memory. */
+  /**
+   * Opt in to retaining transiently failed checkpoint bodies in memory, for
+   * `flushPendingReplays()`. One older than 23 hours is dropped unsent:
+   * Agentrail remembers an idempotency key for 24.
+   */
   readonly replayPending?: boolean;
+  /** At most this many pending replays are kept (0–256, default 256); the oldest is dropped first. */
   readonly maxPendingReplays?: number;
+  /** Grants kept in the in-memory cache (default 256; 0 disables caching). */
   readonly grantCacheSize?: number;
+  /**
+   * The longest a cached grant is served before it is revalidated by ETag
+   * (default 30 000 ms). Agentrail's `Cache-Control` and `Age` may say less.
+   */
   readonly grantTtlMs?: number;
+  /**
+   * How long after Agentrail last answered a cached grant may stand in for a
+   * read that failed transiently (default 300 000 ms). The answer is then
+   * `degraded: true`, never a confirmed grant.
+   */
+  readonly grantStaleTtlMs?: number;
   readonly fetch?: typeof fetch;
   /**
    * Whether `incomingRequest`'s `cf-connecting-ip`, `x-forwarded-for` and
@@ -320,15 +341,29 @@ export interface TrustClientOptions {
   readonly onDegraded?: (reason: TrustDegradedReason, error: Error) => void;
 }
 
+/**
+ * What a route needs of a checkpoint client. Kept to `checkpoint` alone, so
+ * an adapter or a test double written for it goes on compiling;
+ * `createTrustClient` returns the wider `ActorTrustClient`.
+ */
 export interface TrustClient {
-  invalidateGrant(accountId: string, accountKind?: TrustAccountKind): void;
-  invalidateGrantByHash(accountHash: string): void;
+  checkpoint(input: TrustCheckpointInput): Promise<TrustCheckpointOutcome>;
+}
+
+/** The client `createTrustClient` makes: the checkpoint, the grant ledger and the replay queue. */
+export interface ActorTrustClient extends TrustClient {
+  /**
+   * The account's standing grant: `grant: null` when Agentrail has none,
+   * `degraded: true` when it could not be read.
+   */
   getGrant(
     accountId: string,
     options?: TrustGrantOptions,
   ): Promise<TrustGrantOutcome>;
+  invalidateGrant(accountId: string, accountKind?: TrustAccountKind): void;
+  invalidateGrantByHash(accountHash: string): void;
+  /** Resends retained checkpoints that failed transiently; a no-op unless `replayPending` is set. */
   flushPendingReplays(): Promise<void>;
-  checkpoint(input: TrustCheckpointInput): Promise<TrustCheckpointOutcome>;
 }
 
 /** The longest of each the checkpoint takes (`trustCheckpointRequestSchema`). */
@@ -709,8 +744,22 @@ function degradedOutcome(): TrustDegradedOutcome {
   };
 }
 
+/**
+ * Agentrail remembers a checkpoint's idempotency key for 24 hours. A replay
+ * older than 23 is dropped, so one never reaches it after the key is gone
+ * and is evaluated as a second checkpoint.
+ */
+const REPLAY_TTL_MS = 23 * 60 * 60 * 1000;
+
+interface PendingReplay {
+  readonly body: string;
+  readonly enqueuedAt: number;
+}
+
 /** A client for the checkpoint: create it once, on the server. */
-export function createTrustClient(options: TrustClientOptions): TrustClient {
+export function createTrustClient(
+  options: TrustClientOptions,
+): ActorTrustClient {
   const {
     endpoint = DEFAULT_TRUST_ENDPOINT,
     secretKey,
@@ -774,14 +823,17 @@ export function createTrustClient(options: TrustClientOptions): TrustClient {
           new TrustCheckpointHttpError(response.status),
         );
       }
-      payload = await response.json();
+      payload = await readTrustJson(response);
     } catch (error) {
       if (timedOut(error)) {
         onTransient?.();
         return degrade('timeout', error);
       }
-      if (error instanceof SyntaxError) {
+      if (error instanceof TrustResponseJsonError) {
         return degrade('invalid_json', error);
+      }
+      if (error instanceof TrustResponseTooLargeError) {
+        return degrade('invalid_response', error);
       }
       // Fetch rejects with a TypeError only when the network failed.
       if (error instanceof TypeError) {
@@ -802,26 +854,30 @@ export function createTrustClient(options: TrustClientOptions): TrustClient {
     return { ...verdict, degraded: false };
   }
 
-  const pending = new Map<string, string>();
+  const pending = new Map<string, PendingReplay>();
   const maxPending = options.maxPendingReplays ?? 256;
   const capacity = Number.isFinite(maxPending)
     ? Math.max(0, Math.min(256, Math.floor(maxPending)))
     : 256;
   let flush: Promise<void> | undefined;
   async function drain(): Promise<void> {
-    for (const [id, body] of [...pending]) {
-      if (pending.get(id) !== body) continue;
+    for (const [id, item] of [...pending]) {
+      if (pending.get(id) !== item) continue;
+      if (Date.now() - item.enqueuedAt > REPLAY_TTL_MS) {
+        pending.delete(id);
+        continue;
+      }
       const attempt = { retry: false };
       try {
-        await submit(body, () => {
+        await submit(item.body, () => {
           attempt.retry = true;
         });
       } catch (error) {
-        if (error instanceof TrustClientConfigError && pending.get(id) === body)
+        if (error instanceof TrustClientConfigError && pending.get(id) === item)
           pending.delete(id);
         throw error;
       }
-      if (!attempt.retry && pending.get(id) === body) pending.delete(id);
+      if (!attempt.retry && pending.get(id) === item) pending.delete(id);
     }
   }
 
@@ -835,6 +891,7 @@ export function createTrustClient(options: TrustClientOptions): TrustClient {
       }),
     capacity: options.grantCacheSize ?? 256,
     ttlMs: options.grantTtlMs ?? 30_000,
+    staleTtlMs: options.grantStaleTtlMs ?? 300_000,
     configError: (status) => new TrustClientConfigError(status),
     report: degrade,
   });
@@ -856,7 +913,7 @@ export function createTrustClient(options: TrustClientOptions): TrustClient {
             break;
           }
         }
-        pending.set(id, body);
+        pending.set(id, { body, enqueuedAt: Date.now() });
       });
       if (!attempt.retry) pending.delete(id);
       return outcome;

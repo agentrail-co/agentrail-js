@@ -482,3 +482,4 @@ function navigationStatus(window: Page): number | null {
     entry === undefined ? undefined : Reflect.get(entry, 'responseStatus');
   return typeof status === 'number' && status > 0 ? status : null;
 }
+export { attachActorToken, getActorToken } from './trust.js';

@@ -1,3 +1,10 @@
+import type { TrustAccountKind } from './trust-grants.js';
+import { newId } from './id.js';
+import {
+  createGrantReader,
+  type TrustGrantOptions,
+  type TrustGrantOutcome,
+} from './trust-grants.js';
 import { CLI_HEADER, readCliHeader, type CliMode } from './cli-header.js';
 import { SELF_TEST_HEADER, selfTestTokenOf } from './self-test.js';
 
@@ -26,7 +33,14 @@ const CHECKPOINT_PATH = '/v1/trust/checkpoints';
 /** The cookie `agentrail-browser` keeps the page's actor token in. */
 export const ACTOR_TOKEN_COOKIE = 'agentrail_at';
 
-export const TRUST_SURFACES = ['browser', 'edge', 'api', 'mcp', 'cli'] as const;
+export const TRUST_SURFACES = [
+  'browser',
+  'edge',
+  'api',
+  'mcp',
+  'cli',
+  'connector',
+] as const;
 export type TrustSurface = (typeof TRUST_SURFACES)[number];
 
 export const TRUST_CHECKPOINT_KINDS = [
@@ -35,6 +49,10 @@ export const TRUST_CHECKPOINT_KINDS = [
   'api_key_created',
   'mcp_connected',
   'owner_claimed',
+  'credential_created',
+  'oauth_client_registered',
+  'account_joined',
+  'quota_grant',
 ] as const;
 export type TrustCheckpointKind = (typeof TRUST_CHECKPOINT_KINDS)[number];
 
@@ -113,6 +131,11 @@ export type TrustIncomingRequest =
 
 /** What the checkpoint is told of the request itself. */
 export interface TrustRequestFacts {
+  authority?: string;
+  signature?: string;
+  signatureInput?: string;
+  signatureAgent?: string;
+  edgeAttestation?: string;
   ip?: string;
   userAgent?: string;
   ja4?: string;
@@ -133,6 +156,32 @@ export interface TrustCheckpointInput {
   checkpoint: TrustCheckpointKind;
   /** A retry with the same key gets the first answer, not a second verdict. */
   idempotencyKey?: string;
+  account?: { kind: TrustAccountKind; id: string };
+  credentialKind?:
+    | 'session'
+    | 'api_key'
+    | 'cli_token'
+    | 'mcp_oauth'
+    | 'connector_oauth'
+    | 'webhook';
+  oauthSubject?: { provider: string; id: string };
+  phoneHash?: string;
+  paymentFingerprint?: string;
+  sessionHash?: string;
+  egressHash?: string;
+  targetResource?: {
+    kind: 'repo' | 'domain' | 'project' | 'webhook' | 'webhook_host' | 'other';
+    value: string;
+  };
+  provenance?: Partial<
+    Record<
+      'ip' | 'ja4' | 'webBotAuth' | 'emailVerified' | 'owner',
+      | 'edge_verified'
+      | 'customer_asserted'
+      | 'client_asserted'
+      | 'server_verified'
+    >
+  >;
   principalId?: string;
   principalLabel?: string;
   authMethod?:
@@ -253,6 +302,11 @@ export interface TrustClientOptions {
   readonly secretKey: string;
   /** How long the call may take before the route goes on without it; 400 ms by default. */
   readonly timeoutMs?: number;
+  /** Opt in to retaining transiently failed checkpoint bodies in memory. */
+  readonly replayPending?: boolean;
+  readonly maxPendingReplays?: number;
+  readonly grantCacheSize?: number;
+  readonly grantTtlMs?: number;
   readonly fetch?: typeof fetch;
   /**
    * Whether `incomingRequest`'s `cf-connecting-ip`, `x-forwarded-for` and
@@ -263,13 +317,18 @@ export interface TrustClientOptions {
    */
   readonly trustedProxyHeaders?: boolean;
   /**
-   * Told of each checkpoint that let the route go on unchecked, and why.
+   * Told when a checkpoint or grant request fails open, and why.
    * Logs by default; a hook that throws is not told again.
    */
   readonly onDegraded?: (reason: TrustDegradedReason, error: Error) => void;
 }
 
 export interface TrustClient {
+  getGrant(
+    accountId: string,
+    options?: TrustGrantOptions,
+  ): Promise<TrustGrantOutcome>;
+  flushPendingReplays(): Promise<void>;
   checkpoint(input: TrustCheckpointInput): Promise<TrustCheckpointOutcome>;
 }
 
@@ -428,6 +487,7 @@ function requestFactsOf(
     LIMITS.mcpProtocolVersion,
     PRINTABLE,
   );
+  const cliStartedBy = headerOf(headers, 'x-agentrail-cli-started-by');
   const facts: TrustRequestFacts = {
     ...(ip === undefined ? {} : { ip }),
     ...(userAgent === undefined ? {} : { userAgent }),
@@ -435,7 +495,46 @@ function requestFactsOf(
     ...(cli === null ? {} : { cliStartedBy: STARTED_BY[cli.mode] }),
     ...(cli?.machineId === undefined ? {} : { cliMachineId: cli.machineId }),
     ...(mcpProtocolVersion === undefined ? {} : { mcpProtocolVersion }),
+    ...(['agent', 'ci', 'script', 'terminal'].includes(cliStartedBy ?? '')
+      ? { cliStartedBy: cliStartedBy as TrustCliStartedBy }
+      : {}),
   };
+  const observed = {
+    authority: bounded(
+      (headers instanceof Headers
+        ? undefined
+        : headerOf(headers, ':authority')) ??
+        headerOf(headers, 'host') ??
+        urlOf(incoming.url)?.host,
+      255,
+      PRINTABLE,
+    ),
+    signature: bounded(headerOf(headers, 'signature'), 4096, PRINTABLE),
+    signatureInput: bounded(
+      headerOf(headers, 'signature-input'),
+      2048,
+      PRINTABLE,
+    ),
+    signatureAgent: bounded(
+      headerOf(headers, 'signature-agent'),
+      512,
+      PRINTABLE,
+    ),
+    edgeAttestation: bounded(
+      headerOf(headers, 'x-agentrail-edge-attestation'),
+      4096,
+      OPAQUE,
+    ),
+    cliMachineId: bounded(
+      headerOf(headers, 'x-agentrail-cli-machine-id'),
+      128,
+      OPAQUE,
+    ),
+  };
+  for (const field of Object.keys(observed) as (keyof typeof observed)[]) {
+    const value = observed[field];
+    if (value !== undefined) facts[field] = value;
+  }
   return {
     facts,
     actorToken: bounded(
@@ -456,6 +555,17 @@ function bodyOf(
   defaultTrustedProxyHeaders: boolean,
 ): Omit<TrustCheckpointInput, 'incomingRequest' | 'trustedProxyHeaders'> {
   const { incomingRequest, trustedProxyHeaders, ...rest } = input;
+  if (rest.targetResource?.kind === 'webhook') {
+    rest.targetResource = { ...rest.targetResource, kind: 'webhook_host' };
+  }
+  if (rest.provenance !== undefined) {
+    rest.provenance = Object.fromEntries(
+      Object.entries(rest.provenance).map(([field, value]) => [
+        field,
+        value === 'server_verified' ? 'customer_asserted' : value,
+      ]),
+    );
+  }
   if (incomingRequest === undefined) return rest;
   const read = requestFactsOf(
     incomingRequest,
@@ -635,7 +745,7 @@ export function createTrustClient(options: TrustClientOptions): TrustClient {
     options.onDegraded ??
     ((reason: TrustDegradedReason, error: Error) => {
       console.warn(
-        `agentrail: the trust checkpoint went unchecked (${reason}): ${error.message}`,
+        `agentrail: an Actor Trust request degraded (${reason}): ${error.message}`,
       );
     });
 
@@ -652,51 +762,121 @@ export function createTrustClient(options: TrustClientOptions): TrustClient {
     return degradedOutcome();
   }
 
+  async function submit(
+    body: string,
+    onTransient?: () => void,
+  ): Promise<TrustCheckpointOutcome> {
+    let response: Response;
+    let payload: unknown;
+    try {
+      response = await send(url, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${secretKey}`,
+          'content-type': 'application/json',
+        },
+        body,
+        redirect: 'manual',
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (response.status === 401 || response.status === 403) {
+        await response.body?.cancel();
+        throw new TrustClientConfigError(response.status);
+      }
+      if (response.status !== 200) {
+        await response.body?.cancel();
+        if (response.status >= 500 || response.status === 429) onTransient?.();
+        return degrade(
+          'http_error',
+          new TrustCheckpointHttpError(response.status),
+        );
+      }
+      payload = await response.json();
+    } catch (error) {
+      if (timedOut(error)) {
+        onTransient?.();
+        return degrade('timeout', error as DOMException);
+      }
+      if (error instanceof SyntaxError) {
+        onTransient?.();
+        return degrade('invalid_json', error);
+      }
+      // Fetch rejects with a TypeError only when the network failed.
+      if (error instanceof TypeError) {
+        onTransient?.();
+        return degrade('network_error', error);
+      }
+      throw error;
+    }
+    const verdict = verdictOf(payload);
+    if (verdict === null) {
+      onTransient?.();
+      return degrade(
+        'invalid_response',
+        new TrustCheckpointInvalidResponseError(
+          'The trust checkpoint answered 200 without a whole verdict.',
+        ),
+      );
+    }
+    return { ...verdict, degraded: false };
+  }
+
+  const pending = new Map<string, string>();
+  const capacity = Math.max(
+    0,
+    Math.min(256, Math.floor(options.maxPendingReplays ?? 256)),
+  );
+  let flush: Promise<void> | undefined;
+  async function drain(): Promise<void> {
+    for (const [id, body] of [...pending]) {
+      if (pending.get(id) !== body) continue;
+      const attempt = { retry: false };
+      await submit(body, () => {
+        attempt.retry = true;
+      });
+      if (!attempt.retry && pending.get(id) === body) pending.delete(id);
+    }
+  }
+
   return {
     async checkpoint(input) {
-      const body = JSON.stringify(bodyOf(input, trustedProxyHeaders));
-      let response: Response;
-      let payload: unknown;
-      try {
-        response = await send(url, {
-          method: 'POST',
-          headers: {
-            authorization: `Bearer ${secretKey}`,
-            'content-type': 'application/json',
-          },
-          body,
+      const payload = bodyOf(input, trustedProxyHeaders);
+      if (options.replayPending !== true || capacity === 0)
+        return submit(JSON.stringify(payload));
+      const id = payload.idempotencyKey ?? newId();
+      const body = JSON.stringify({ ...payload, idempotencyKey: id });
+      const outcome = await submit(body, () => {
+        if (pending.has(id)) return;
+        if (pending.size >= capacity) {
+          for (const oldest of pending.keys()) {
+            pending.delete(oldest);
+            break;
+          }
+        }
+        pending.set(id, body);
+      });
+      if (!outcome.degraded) pending.delete(id);
+      return outcome;
+    },
+    flushPendingReplays() {
+      flush ??= drain().finally(() => {
+        flush = undefined;
+      });
+      return flush;
+    },
+    getGrant: createGrantReader({
+      endpoint: endpoint.replace(/\/+$/u, ''),
+      request: (url, headers) =>
+        send(url, {
+          headers: { ...headers, authorization: `Bearer ${secretKey}` },
           redirect: 'manual',
           signal: AbortSignal.timeout(timeoutMs),
-        });
-        if (response.status === 401 || response.status === 403) {
-          await response.body?.cancel();
-          throw new TrustClientConfigError(response.status);
-        }
-        if (response.status !== 200) {
-          await response.body?.cancel();
-          return degrade(
-            'http_error',
-            new TrustCheckpointHttpError(response.status),
-          );
-        }
-        payload = await response.json();
-      } catch (error) {
-        if (timedOut(error)) return degrade('timeout', error as DOMException);
-        if (error instanceof SyntaxError) return degrade('invalid_json', error);
-        // Fetch rejects with a TypeError only when the network failed.
-        if (error instanceof TypeError) return degrade('network_error', error);
-        throw error;
-      }
-      const verdict = verdictOf(payload);
-      if (verdict === null)
-        return degrade(
-          'invalid_response',
-          new TrustCheckpointInvalidResponseError(
-            'The trust checkpoint answered 200 without a whole verdict.',
-          ),
-        );
-      return { ...verdict, degraded: false };
-    },
+        }),
+      capacity: options.grantCacheSize ?? 256,
+      ttlMs: options.grantTtlMs ?? 30_000,
+      configError: (status) => new TrustClientConfigError(status),
+      report: degrade,
+    }),
   };
 }
 

@@ -1,6 +1,13 @@
-import type { IncomingMessage } from 'node:http';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 
-import type { TrustIncomingRequest } from 'agentrail-core';
+import {
+  mcpTrustFacts,
+  type TrustIncomingRequest,
+  type TrustCheckpointInput,
+  type TrustCheckpointOutcome,
+  type TrustClient,
+  type TrustRequestFacts,
+} from 'agentrail-core';
 
 export interface TrustRequestOptions {
   /**
@@ -35,5 +42,61 @@ export function trustRequestOf(
     headers: request.headers,
     url: request.url,
     ...(ip === undefined ? {} : { ip }),
+  };
+}
+
+export interface TrustCheckpointMiddlewareOptions extends TrustRequestOptions {
+  input(
+    request: IncomingMessage,
+  ): TrustCheckpointInput | Promise<TrustCheckpointInput>;
+  onOutcome?(
+    outcome: TrustCheckpointOutcome,
+    request: IncomingMessage,
+    response: ServerResponse,
+  ): void | Promise<void>;
+}
+
+/** Run a checkpoint before handing control to the next request handler. */
+export function createTrustCheckpointMiddleware(
+  client: Pick<TrustClient, 'checkpoint'>,
+  options: TrustCheckpointMiddlewareOptions,
+) {
+  return async (
+    request: IncomingMessage,
+    response: ServerResponse,
+    next: (error?: unknown) => void,
+  ): Promise<void> => {
+    try {
+      const input = await options.input(request);
+      const outcome = await client.checkpoint({
+        ...input,
+        incomingRequest:
+          input.incomingRequest ?? trustRequestOf(request, options),
+      });
+      await options.onOutcome?.(outcome, request, response);
+    } catch (error) {
+      next(error);
+      return;
+    }
+    if (!response.writableEnded) next();
+  };
+}
+
+/** Read MCP initialize facts with the transport's protocol header taking precedence. */
+export function extractMcpTrustContext(
+  headers: TrustIncomingRequest['headers'],
+  initParams?: unknown,
+): TrustRequestFacts {
+  const version =
+    headers instanceof Headers
+      ? headers.get('mcp-protocol-version')
+      : Object.entries(headers).find(
+          ([name]) => name.toLowerCase() === 'mcp-protocol-version',
+        )?.[1];
+  return {
+    ...mcpTrustFacts(initParams),
+    ...(typeof version === 'string'
+      ? mcpTrustFacts({ protocolVersion: version })
+      : {}),
   };
 }

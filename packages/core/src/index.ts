@@ -139,3 +139,12 @@ export {
   type TrustWebhookOptions,
   type TrustWebhookVerificationResult,
 } from './trust.js';
+export {
+  parseTrustGrantRevokedWebhook,
+  type TrustAccountKind,
+  type TrustGrantDto,
+  type TrustGrantOptions,
+  type TrustGrantOutcome,
+  type TrustGrantRevokedWebhook,
+  type TrustGrantState,
+} from './trust-grants.js';

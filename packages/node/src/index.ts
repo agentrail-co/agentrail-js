@@ -37,3 +37,17 @@ export {
   type TrustWebhookVerificationResult,
 } from 'agentrail-core';
 export { trustRequestOf, type TrustRequestOptions } from './trust.js';
+export {
+  createTrustCheckpointMiddleware,
+  extractMcpTrustContext,
+  type TrustCheckpointMiddlewareOptions,
+} from './trust.js';
+export {
+  parseTrustGrantRevokedWebhook,
+  type TrustAccountKind,
+  type TrustGrantDto,
+  type TrustGrantOptions,
+  type TrustGrantOutcome,
+  type TrustGrantRevokedWebhook,
+  type TrustGrantState,
+} from 'agentrail-core';

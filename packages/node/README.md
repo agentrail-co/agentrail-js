@@ -271,3 +271,12 @@ framework's OpenTelemetry instrumentation could set on it in 0.4.
 ## Licence
 
 [Apache-2.0](https://github.com/agentrail-co/agentrail-js/blob/main/LICENSE).
+
+### Express and MCP adapters
+
+`createTrustCheckpointMiddleware(client, { input, onOutcome })` gets
+checkpoint input from your request and gives your handler the verdict in
+`onOutcome`. It forwards checkpoint errors to Express through `next`.
+
+Use `extractMcpTrustContext(headers, initializeParams)` to get the MCP
+protocol version and capability names for `checkpoint({ request, ... })`.

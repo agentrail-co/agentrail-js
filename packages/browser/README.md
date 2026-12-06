@@ -105,3 +105,9 @@ Before 1.0, a minor version (0.1 to 0.2) may change what the package offers.
 ## Licence
 
 [Apache-2.0](https://github.com/agentrail-co/agentrail-js/blob/main/LICENSE).
+
+### Signup form payloads
+
+`getActorToken()` reads the current first-party `agentrail_at` cookie.
+Call `attachActorToken(formData)` to include it as `actorToken` in a
+signup or authentication form sent to your server.

@@ -113,6 +113,7 @@ export {
   formatAgentTrustResponse,
   mcpTrustFacts,
   verifyTrustWebhook,
+  type ActorTrustClient,
   type AgentTrustGuidanceResponse,
   type AgentTrustResponseOptions,
   type TrustAccountability,
@@ -139,3 +140,19 @@ export {
   type TrustWebhookOptions,
   type TrustWebhookVerificationResult,
 } from './trust.js';
+export {
+  MAX_TRUST_RESPONSE_BYTES,
+  TrustResponseJsonError,
+  TrustResponseTooLargeError,
+} from './trust-body.js';
+export {
+  TrustGrantHttpError,
+  TrustGrantInvalidResponseError,
+  parseTrustGrantRevokedWebhook,
+  type TrustAccountKind,
+  type TrustGrantDto,
+  type TrustGrantOptions,
+  type TrustGrantOutcome,
+  type TrustGrantRevokedWebhook,
+  type TrustGrantState,
+} from './trust-grants.js';

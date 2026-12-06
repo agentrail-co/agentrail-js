@@ -19,3 +19,9 @@ export type {
 } from './commands.js';
 export { LocalSessionError } from './session.js';
 export { CLI_HEADER, type CliMode } from 'agentrail-core';
+export {
+  detectCliStartedBy,
+  getCliMachineId,
+  getCliTrustHeaders,
+  type CliTrustHeaderOptions,
+} from './trust.js';

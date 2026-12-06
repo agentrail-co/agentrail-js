@@ -85,3 +85,24 @@ function cookieOf(document: Document, name: string): string | undefined {
 export function isSecure(window: Page): boolean {
   return window.location.protocol === 'https:';
 }
+
+/** Read the latest first-party Actor Trust cookie. */
+export function getActorToken(
+  document: Document | undefined = typeof globalThis.document === 'undefined'
+    ? undefined
+    : globalThis.document,
+): string | undefined {
+  return document === undefined
+    ? undefined
+    : readActorToken(cookieOf(document, ACTOR_TOKEN_COOKIE));
+}
+
+/** Attach the token to a signup or authentication form payload. */
+export function attachActorToken(
+  form: FormData,
+  document?: Document,
+): FormData {
+  const token = getActorToken(document);
+  if (token !== undefined) form.set('actorToken', token);
+  return form;
+}

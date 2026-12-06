@@ -1,3 +1,16 @@
+import {
+  readTrustJson,
+  TrustResponseJsonError,
+  TrustResponseTooLargeError,
+} from './trust-body.js';
+import { timedOut } from './trust-timeout.js';
+import type { TrustAccountKind } from './trust-grants.js';
+import { newId } from './id.js';
+import {
+  createGrantReader,
+  type TrustGrantOptions,
+  type TrustGrantOutcome,
+} from './trust-grants.js';
 import { CLI_HEADER, readCliHeader, type CliMode } from './cli-header.js';
 import { SELF_TEST_HEADER, selfTestTokenOf } from './self-test.js';
 
@@ -26,7 +39,14 @@ const CHECKPOINT_PATH = '/v1/trust/checkpoints';
 /** The cookie `agentrail-browser` keeps the page's actor token in. */
 export const ACTOR_TOKEN_COOKIE = 'agentrail_at';
 
-export const TRUST_SURFACES = ['browser', 'edge', 'api', 'mcp', 'cli'] as const;
+export const TRUST_SURFACES = [
+  'browser',
+  'edge',
+  'api',
+  'mcp',
+  'cli',
+  'connector',
+] as const;
 export type TrustSurface = (typeof TRUST_SURFACES)[number];
 
 export const TRUST_CHECKPOINT_KINDS = [
@@ -35,6 +55,9 @@ export const TRUST_CHECKPOINT_KINDS = [
   'api_key_created',
   'mcp_connected',
   'owner_claimed',
+  'credential_created',
+  'oauth_client_registered',
+  'account_joined',
 ] as const;
 export type TrustCheckpointKind = (typeof TRUST_CHECKPOINT_KINDS)[number];
 
@@ -113,6 +136,11 @@ export type TrustIncomingRequest =
 
 /** What the checkpoint is told of the request itself. */
 export interface TrustRequestFacts {
+  authority?: string;
+  signature?: string;
+  signatureInput?: string;
+  signatureAgent?: string;
+  edgeAttestation?: string;
   ip?: string;
   userAgent?: string;
   ja4?: string;
@@ -133,6 +161,29 @@ export interface TrustCheckpointInput {
   checkpoint: TrustCheckpointKind;
   /** A retry with the same key gets the first answer, not a second verdict. */
   idempotencyKey?: string;
+  account?: { kind: TrustAccountKind; id: string };
+  credentialKind?:
+    | 'session'
+    | 'api_key'
+    | 'cli_token'
+    | 'mcp_oauth'
+    | 'connector_oauth'
+    | 'webhook';
+  oauthSubject?: { provider: string; id: string };
+  phoneHash?: string;
+  paymentFingerprint?: string;
+  sessionHash?: string;
+  egressHash?: string;
+  targetResource?: {
+    kind: 'repo' | 'domain' | 'project' | 'webhook_host';
+    value: string;
+  };
+  provenance?: Partial<
+    Record<
+      'ip' | 'ja4' | 'webBotAuth' | 'emailVerified' | 'owner',
+      'customer_asserted' | 'client_asserted'
+    >
+  >;
   principalId?: string;
   principalLabel?: string;
   authMethod?:
@@ -253,6 +304,27 @@ export interface TrustClientOptions {
   readonly secretKey: string;
   /** How long the call may take before the route goes on without it; 400 ms by default. */
   readonly timeoutMs?: number;
+  /**
+   * Opt in to retaining transiently failed checkpoint bodies in memory, for
+   * `flushPendingReplays()`. One older than 23 hours is dropped unsent:
+   * Agentrail remembers an idempotency key for 24.
+   */
+  readonly replayPending?: boolean;
+  /** At most this many pending replays are kept (0–256, default 256); the oldest is dropped first. */
+  readonly maxPendingReplays?: number;
+  /** Grants kept in the in-memory cache (default 256; 0 disables caching). */
+  readonly grantCacheSize?: number;
+  /**
+   * The longest a cached grant is served before it is revalidated by ETag
+   * (default 30 000 ms). Agentrail's `Cache-Control` and `Age` may say less.
+   */
+  readonly grantTtlMs?: number;
+  /**
+   * How long after Agentrail last answered a cached grant may stand in for a
+   * read that failed transiently (default 300 000 ms). The answer is then
+   * `degraded: true`, never a confirmed grant.
+   */
+  readonly grantStaleTtlMs?: number;
   readonly fetch?: typeof fetch;
   /**
    * Whether `incomingRequest`'s `cf-connecting-ip`, `x-forwarded-for` and
@@ -263,14 +335,35 @@ export interface TrustClientOptions {
    */
   readonly trustedProxyHeaders?: boolean;
   /**
-   * Told of each checkpoint that let the route go on unchecked, and why.
+   * Told when a checkpoint or grant request fails open, and why.
    * Logs by default; a hook that throws is not told again.
    */
   readonly onDegraded?: (reason: TrustDegradedReason, error: Error) => void;
 }
 
+/**
+ * What a route needs of a checkpoint client. Kept to `checkpoint` alone, so
+ * an adapter or a test double written for it goes on compiling;
+ * `createTrustClient` returns the wider `ActorTrustClient`.
+ */
 export interface TrustClient {
   checkpoint(input: TrustCheckpointInput): Promise<TrustCheckpointOutcome>;
+}
+
+/** The client `createTrustClient` makes: the checkpoint, the grant ledger and the replay queue. */
+export interface ActorTrustClient extends TrustClient {
+  /**
+   * The account's standing grant: `grant: null` when Agentrail has none,
+   * `degraded: true` when it could not be read.
+   */
+  getGrant(
+    accountId: string,
+    options?: TrustGrantOptions,
+  ): Promise<TrustGrantOutcome>;
+  invalidateGrant(accountId: string, accountKind?: TrustAccountKind): void;
+  invalidateGrantByHash(accountHash: string): void;
+  /** Resends retained checkpoints that failed transiently; a no-op unless `replayPending` is set. */
+  flushPendingReplays(): Promise<void>;
 }
 
 /** The longest of each the checkpoint takes (`trustCheckpointRequestSchema`). */
@@ -428,14 +521,51 @@ function requestFactsOf(
     LIMITS.mcpProtocolVersion,
     PRINTABLE,
   );
+  const cliStartedBy = headerOf(headers, 'x-agentrail-cli-started-by');
   const facts: TrustRequestFacts = {
     ...(ip === undefined ? {} : { ip }),
     ...(userAgent === undefined ? {} : { userAgent }),
     ...(headerNames.length === 0 ? {} : { headerNames }),
     ...(cli === null ? {} : { cliStartedBy: STARTED_BY[cli.mode] }),
-    ...(cli?.machineId === undefined ? {} : { cliMachineId: cli.machineId }),
     ...(mcpProtocolVersion === undefined ? {} : { mcpProtocolVersion }),
+    ...(['agent', 'ci', 'script', 'terminal'].includes(cliStartedBy ?? '')
+      ? { cliStartedBy: cliStartedBy as TrustCliStartedBy }
+      : {}),
   };
+  const observed = {
+    authority: bounded(
+      (headers instanceof Headers
+        ? undefined
+        : headerOf(headers, ':authority')) ??
+        headerOf(headers, 'host') ??
+        urlOf(incoming.url)?.host,
+      255,
+      PRINTABLE,
+    ),
+    signature: bounded(headerOf(headers, 'signature'), 4096, PRINTABLE),
+    signatureInput: bounded(
+      headerOf(headers, 'signature-input'),
+      2048,
+      PRINTABLE,
+    ),
+    signatureAgent: bounded(
+      headerOf(headers, 'signature-agent'),
+      512,
+      PRINTABLE,
+    ),
+    edgeAttestation: bounded(
+      headerOf(headers, 'x-agentrail-edge-attestation'),
+      4096,
+      OPAQUE,
+    ),
+    cliMachineId:
+      cli?.machineId ??
+      bounded(headerOf(headers, 'x-agentrail-cli-machine-id'), 128, OPAQUE),
+  };
+  for (const field of Object.keys(observed) as (keyof typeof observed)[]) {
+    const value = observed[field];
+    if (value !== undefined) facts[field] = value;
+  }
   return {
     facts,
     actorToken: bounded(
@@ -614,15 +744,22 @@ function degradedOutcome(): TrustDegradedOutcome {
   };
 }
 
-function timedOut(error: unknown): boolean {
-  return (
-    error instanceof DOMException &&
-    (error.name === 'TimeoutError' || error.name === 'AbortError')
-  );
+/**
+ * Agentrail remembers a checkpoint's idempotency key for 24 hours. A replay
+ * older than 23 is dropped, so one never reaches it after the key is gone
+ * and is evaluated as a second checkpoint.
+ */
+const REPLAY_TTL_MS = 23 * 60 * 60 * 1000;
+
+interface PendingReplay {
+  readonly body: string;
+  readonly enqueuedAt: number;
 }
 
 /** A client for the checkpoint: create it once, on the server. */
-export function createTrustClient(options: TrustClientOptions): TrustClient {
+export function createTrustClient(
+  options: TrustClientOptions,
+): ActorTrustClient {
   const {
     endpoint = DEFAULT_TRUST_ENDPOINT,
     secretKey,
@@ -635,7 +772,7 @@ export function createTrustClient(options: TrustClientOptions): TrustClient {
     options.onDegraded ??
     ((reason: TrustDegradedReason, error: Error) => {
       console.warn(
-        `agentrail: the trust checkpoint went unchecked (${reason}): ${error.message}`,
+        `agentrail: an Actor Trust request degraded (${reason}): ${error.message}`,
       );
     });
 
@@ -652,51 +789,142 @@ export function createTrustClient(options: TrustClientOptions): TrustClient {
     return degradedOutcome();
   }
 
-  return {
-    async checkpoint(input) {
-      const body = JSON.stringify(bodyOf(input, trustedProxyHeaders));
-      let response: Response;
-      let payload: unknown;
+  async function submit(
+    body: string,
+    onTransient?: () => void,
+  ): Promise<TrustCheckpointOutcome> {
+    let response: Response;
+    let payload: unknown;
+    try {
+      response = await send(url, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${secretKey}`,
+          'content-type': 'application/json',
+        },
+        body,
+        redirect: 'manual',
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (response.status === 401 || response.status === 403) {
+        await response.body?.cancel();
+        throw new TrustClientConfigError(response.status);
+      }
+      if (response.status !== 200) {
+        await response.body?.cancel();
+        if (
+          response.status >= 500 ||
+          response.status === 429 ||
+          response.status === 408
+        )
+          onTransient?.();
+        return degrade(
+          'http_error',
+          new TrustCheckpointHttpError(response.status),
+        );
+      }
+      payload = await readTrustJson(response);
+    } catch (error) {
+      if (timedOut(error)) {
+        onTransient?.();
+        return degrade('timeout', error);
+      }
+      if (error instanceof TrustResponseJsonError) {
+        return degrade('invalid_json', error);
+      }
+      if (error instanceof TrustResponseTooLargeError) {
+        return degrade('invalid_response', error);
+      }
+      // Fetch rejects with a TypeError only when the network failed.
+      if (error instanceof TypeError) {
+        onTransient?.();
+        return degrade('network_error', error);
+      }
+      throw error;
+    }
+    const verdict = verdictOf(payload);
+    if (verdict === null) {
+      return degrade(
+        'invalid_response',
+        new TrustCheckpointInvalidResponseError(
+          'The trust checkpoint answered 200 without a whole verdict.',
+        ),
+      );
+    }
+    return { ...verdict, degraded: false };
+  }
+
+  const pending = new Map<string, PendingReplay>();
+  const maxPending = options.maxPendingReplays ?? 256;
+  const capacity = Number.isFinite(maxPending)
+    ? Math.max(0, Math.min(256, Math.floor(maxPending)))
+    : 256;
+  let flush: Promise<void> | undefined;
+  async function drain(): Promise<void> {
+    for (const [id, item] of [...pending]) {
+      if (pending.get(id) !== item) continue;
+      if (Date.now() - item.enqueuedAt > REPLAY_TTL_MS) {
+        pending.delete(id);
+        continue;
+      }
+      const attempt = { retry: false };
       try {
-        response = await send(url, {
-          method: 'POST',
-          headers: {
-            authorization: `Bearer ${secretKey}`,
-            'content-type': 'application/json',
-          },
-          body,
-          redirect: 'manual',
-          signal: AbortSignal.timeout(timeoutMs),
+        await submit(item.body, () => {
+          attempt.retry = true;
         });
-        if (response.status === 401 || response.status === 403) {
-          await response.body?.cancel();
-          throw new TrustClientConfigError(response.status);
-        }
-        if (response.status !== 200) {
-          await response.body?.cancel();
-          return degrade(
-            'http_error',
-            new TrustCheckpointHttpError(response.status),
-          );
-        }
-        payload = await response.json();
       } catch (error) {
-        if (timedOut(error)) return degrade('timeout', error as DOMException);
-        if (error instanceof SyntaxError) return degrade('invalid_json', error);
-        // Fetch rejects with a TypeError only when the network failed.
-        if (error instanceof TypeError) return degrade('network_error', error);
+        if (error instanceof TrustClientConfigError && pending.get(id) === item)
+          pending.delete(id);
         throw error;
       }
-      const verdict = verdictOf(payload);
-      if (verdict === null)
-        return degrade(
-          'invalid_response',
-          new TrustCheckpointInvalidResponseError(
-            'The trust checkpoint answered 200 without a whole verdict.',
-          ),
-        );
-      return { ...verdict, degraded: false };
+      if (!attempt.retry && pending.get(id) === item) pending.delete(id);
+    }
+  }
+
+  const grants = createGrantReader({
+    endpoint: endpoint.replace(/\/+$/u, ''),
+    request: (url, headers) =>
+      send(url, {
+        headers: { ...headers, authorization: `Bearer ${secretKey}` },
+        redirect: 'manual',
+        signal: AbortSignal.timeout(timeoutMs),
+      }),
+    capacity: options.grantCacheSize ?? 256,
+    ttlMs: options.grantTtlMs ?? 30_000,
+    staleTtlMs: options.grantStaleTtlMs ?? 300_000,
+    configError: (status) => new TrustClientConfigError(status),
+    report: degrade,
+  });
+
+  return {
+    async checkpoint(input) {
+      const payload = bodyOf(input, trustedProxyHeaders);
+      if (options.replayPending !== true || capacity === 0)
+        return submit(JSON.stringify(payload));
+      const id = payload.idempotencyKey ?? newId();
+      const body = JSON.stringify({ ...payload, idempotencyKey: id });
+      const attempt = { retry: false };
+      const outcome = await submit(body, () => {
+        attempt.retry = true;
+        if (pending.has(id)) return;
+        if (pending.size >= capacity) {
+          for (const oldest of pending.keys()) {
+            pending.delete(oldest);
+            break;
+          }
+        }
+        pending.set(id, { body, enqueuedAt: Date.now() });
+      });
+      if (!attempt.retry) pending.delete(id);
+      return outcome;
     },
+    flushPendingReplays() {
+      flush ??= drain().finally(() => {
+        flush = undefined;
+      });
+      return flush;
+    },
+    ...grants,
   };
 }
 

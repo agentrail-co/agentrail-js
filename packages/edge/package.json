@@ -30,7 +30,8 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "agentrail-core": "workspace:*"
+    "agentrail-core": "workspace:*",
+    "ipaddr.js": "^2.5.0"
   },
   "devDependencies": {
     "@types/node": "24.13.3",

@@ -18,3 +18,9 @@ export {
   type RequestHead,
 } from './edge.js';
 export { MARKER_PARAMETER, markLinks, type MarkedHosts } from './links.js';
+export {
+  createTrustEdgeGate,
+  extractEdgeTrustHeaders,
+  type TrustEdgeFacts,
+  type TrustEdgeOptions,
+} from './trust.js';

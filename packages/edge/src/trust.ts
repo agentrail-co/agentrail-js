@@ -1,3 +1,5 @@
+import ipaddr from 'ipaddr.js';
+
 import {
   createSignatureVerifier,
   type SignatureVerifierOptions,
@@ -27,7 +29,13 @@ function operatorOf(agent: string): string | undefined {
 
 export interface TrustEdgeOptions extends SignatureVerifierOptions {
   readonly workspaceId: string;
-  /** Raw workspace attestation key bytes, or a UTF-8 secret. */
+  /** Trusted authority override for deployments that rewrite the request URL. */
+  readonly authority?: string;
+  /**
+   * Raw workspace key bytes or a UTF-8 secret for Agentrail-operated edge
+   * gateways only. Keep platform attestation keys out of customer tenants.
+   * Omit this option to forward the original trust headers without attesting.
+   */
   readonly edgeAttestationSecret?: string | Uint8Array<ArrayBuffer>;
 }
 
@@ -51,11 +59,29 @@ function base64url(bytes: Uint8Array): string {
     .replace(/=+$/u, '');
 }
 
+function isIp(value: string): boolean {
+  return (
+    ipaddr.IPv4.isValidFourPartDecimal(value) ||
+    (value.includes(':') && !value.includes('%') && ipaddr.IPv6.isValid(value))
+  );
+}
+
 /** Verify Web Bot Auth at the edge and add a short-lived attestation for the origin. */
 export function createTrustEdgeGate(options: TrustEdgeOptions) {
   const verify = createSignatureVerifier(options);
   const encode = new TextEncoder();
-  const secret = options.edgeAttestationSecret;
+  const configuredSecret = options.edgeAttestationSecret;
+  const secret =
+    typeof configuredSecret === 'string'
+      ? encode.encode(configuredSecret)
+      : configuredSecret?.slice();
+  if (
+    secret !== undefined &&
+    (secret.byteLength === 0 ||
+      (typeof configuredSecret === 'string' &&
+        configuredSecret.trim().length === 0))
+  )
+    throw new TypeError('The edge attestation secret must be non-empty.');
   const now = options.now ?? Date.now;
   let key: Promise<CryptoKey> | undefined;
   return async (
@@ -65,29 +91,30 @@ export function createTrustEdgeGate(options: TrustEdgeOptions) {
     const headers = extractEdgeTrustHeaders(request);
     if (secret === undefined) return headers;
     const signed = await verify(request);
-    const authority = new URL(request.url).host;
+    const authority = options.authority ?? new URL(request.url).host;
     const operator =
       signed?.outcome === 'verified' ? operatorOf(signed.agent) : undefined;
-    const expiresAt = Math.floor(now() / 1000) + 60;
+    const expiresAt = Math.floor(now() / 1000) + 30;
     const payload = base64url(
       encode.encode(
         JSON.stringify({
           workspaceId: options.workspaceId,
           authority,
           expiresAt,
-          ip,
+          ip: ip !== undefined && isIp(ip) ? ip : undefined,
           ja4,
           operator,
         }),
       ),
     );
-    key ??= crypto.subtle.importKey(
-      'raw',
-      typeof secret === 'string' ? encode.encode(secret) : secret,
-      { name: 'HMAC', hash: 'SHA-256' },
-      false,
-      ['sign'],
-    );
+    key ??= crypto.subtle
+      .importKey('raw', secret, { name: 'HMAC', hash: 'SHA-256' }, false, [
+        'sign',
+      ])
+      .catch((error: unknown) => {
+        key = undefined;
+        throw error;
+      });
     const mac = await crypto.subtle.sign(
       'HMAC',
       await key,

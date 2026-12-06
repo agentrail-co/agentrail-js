@@ -47,7 +47,11 @@ const SIGNUP = { surface: 'api', checkpoint: 'signup' } as const;
 /** A client whose calls answer `answer`, and the bodies it sent. */
 function clientAnswering(
   answer: () => Response | Promise<Response>,
-  options: { trustedProxyHeaders?: boolean } = {},
+  options: {
+    trustedProxyHeaders?: boolean;
+    replayPending?: boolean;
+    maxPendingReplays?: number;
+  } = {},
 ) {
   const bodies: Record<string, unknown>[] = [];
   const degraded: TrustDegradedReason[] = [];
@@ -173,6 +177,7 @@ describe('the trust checkpoint', () => {
               machineId: 'b'.repeat(64),
             }),
             'mcp-protocol-version': '2025-06-18',
+            'x-agentrail-cli-machine-id': 'conflicting-id',
           },
         },
       ),
@@ -331,78 +336,130 @@ describe('a trust webhook', () => {
   });
 });
 
-it.each(['browser', 'edge', 'api', 'mcp', 'cli', 'connector'] as const)(
-  'serializes a %s checkpoint with account and signed request facts',
-  async (surface) => {
-    const { client, bodies } = clientAnswering(() => Response.json(VERDICT));
-    await client.checkpoint({
-      surface,
-      checkpoint: 'account_joined',
-      account: { kind: 'org', id: 'example' },
-      targetResource: { kind: 'domain', value: 'example.com' },
-      provenance: { emailVerified: 'server_verified' },
-      incomingRequest: new Request('https://example.com/', {
-        headers: {
-          'x-agentrail-edge-attestation': 'payload.mac',
-          signature: 'sig=:AQ==:',
-          'signature-input': 'sig=("@authority")',
-          'signature-agent': '"https://example.com"',
-          'x-agentrail-cli-machine-id': 'local-hash',
-          'x-agentrail-cli-started-by': 'script',
-        },
-      }),
-    });
-    expect(bodies).toMatchObject([
-      {
+describe('checkpoint wire and replay', () => {
+  it.each(['browser', 'edge', 'api', 'mcp', 'cli', 'connector'] as const)(
+    'serializes a %s checkpoint with account and signed request facts',
+    async (surface) => {
+      const { client, bodies } = clientAnswering(() => Response.json(VERDICT));
+      await client.checkpoint({
         surface,
         checkpoint: 'account_joined',
         account: { kind: 'org', id: 'example' },
         targetResource: { kind: 'domain', value: 'example.com' },
         provenance: { emailVerified: 'customer_asserted' },
-        request: {
-          authority: 'example.com',
-          edgeAttestation: 'payload.mac',
-          signature: 'sig=:AQ==:',
-          signatureInput: 'sig=("@authority")',
-          signatureAgent: '"https://example.com"',
-          cliMachineId: 'local-hash',
-          cliStartedBy: 'script',
+        incomingRequest: new Request('https://example.com/', {
+          headers: {
+            'x-agentrail-edge-attestation': 'payload.mac',
+            signature: 'sig=:AQ==:',
+            'signature-input': 'sig=("@authority")',
+            'signature-agent': '"https://example.com"',
+            'x-agentrail-cli-machine-id': 'local-hash',
+            'x-agentrail-cli-started-by': 'script',
+          },
+        }),
+      });
+      expect(bodies).toMatchObject([
+        {
+          surface,
+          checkpoint: 'account_joined',
+          account: { kind: 'org', id: 'example' },
+          targetResource: { kind: 'domain', value: 'example.com' },
+          provenance: { emailVerified: 'customer_asserted' },
+          request: {
+            authority: 'example.com',
+            edgeAttestation: 'payload.mac',
+            signature: 'sig=:AQ==:',
+            signatureInput: 'sig=("@authority")',
+            signatureAgent: '"https://example.com"',
+            cliMachineId: 'local-hash',
+            cliStartedBy: 'script',
+          },
         },
-      },
-    ]);
-    expect(bodies[0]).not.toHaveProperty('incomingRequest');
-  },
-);
-
-it('bounds pending replays and resends the original serialized body and key', async () => {
-  const bodies: unknown[] = [];
-  let offline = true;
-  const client = createTrustClient({
-    secretKey: 'sk_test_example',
-    replayPending: true,
-    maxPendingReplays: 1,
-    onDegraded: () => undefined,
-    fetch: (_url, init) => {
-      if (typeof init?.body !== 'string')
-        throw new Error('Expected a JSON request body.');
-      bodies.push(JSON.parse(init.body));
-      return Promise.resolve(
-        offline ? new Response(null, { status: 503 }) : Response.json(VERDICT),
-      );
+      ]);
+      expect(bodies[0]).not.toHaveProperty('incomingRequest');
     },
+  );
+
+  it('bounds pending replays and resends the original serialized body and key', async () => {
+    const bodies: unknown[] = [];
+    let offline = true;
+    const client = createTrustClient({
+      secretKey: 'sk_test_example',
+      replayPending: true,
+      maxPendingReplays: 1,
+      onDegraded: () => undefined,
+      fetch: (_url, init) => {
+        if (typeof init?.body !== 'string')
+          throw new Error('Expected a JSON request body.');
+        bodies.push(JSON.parse(init.body));
+        return Promise.resolve(
+          offline
+            ? new Response(null, { status: 503 })
+            : Response.json(VERDICT),
+        );
+      },
+    });
+    await client.checkpoint(SIGNUP);
+    await client.checkpoint({ ...SIGNUP, principalId: 'example' });
+    offline = false;
+    await Promise.all([
+      client.flushPendingReplays(),
+      client.flushPendingReplays(),
+    ]);
+    await client.flushPendingReplays();
+    expect(bodies).toHaveLength(3);
+    expect(bodies[1]).toMatchObject({
+      principalId: 'example',
+    });
+    expect(bodies[1]).toHaveProperty('idempotencyKey');
+    expect(bodies[2]).toEqual(bodies[1]);
   });
-  await client.checkpoint(SIGNUP);
-  await client.checkpoint({ ...SIGNUP, principalId: 'example' });
-  offline = false;
-  await Promise.all([
-    client.flushPendingReplays(),
-    client.flushPendingReplays(),
-  ]);
-  await client.flushPendingReplays();
-  expect(bodies).toHaveLength(3);
-  expect(bodies[1]).toMatchObject({
-    principalId: 'example',
+
+  it.each([400, 422, 200, 201])(
+    'does not replay HTTP %i or malformed verdicts',
+    async (status) => {
+      let calls = 0;
+      const client = createTrustClient({
+        secretKey: 'sk_test_example',
+        replayPending: true,
+        onDegraded: () => undefined,
+        fetch: () => {
+          calls += 1;
+          return Promise.resolve(
+            new Response(status === 200 ? '{' : null, { status }),
+          );
+        },
+      });
+      await expect(client.checkpoint(SIGNUP)).resolves.toMatchObject({
+        degraded: true,
+      });
+      await client.flushPendingReplays();
+      expect(calls).toBe(1);
+    },
+  );
+
+  it('replays HTTP 408 with the original idempotency key', async () => {
+    const { client, bodies } = clientAnswering(
+      () => new Response(null, { status: 408 }),
+      {
+        replayPending: true,
+      },
+    );
+    await client.checkpoint(SIGNUP);
+    await client.flushPendingReplays();
+    expect(bodies).toHaveLength(2);
+    expect(bodies[1]).toEqual(bodies[0]);
   });
-  expect(bodies[1]).toHaveProperty('idempotencyKey');
-  expect(bodies[2]).toEqual(bodies[1]);
+
+  it('caps the queue at 256 when capacity is NaN', async () => {
+    const { client, bodies } = clientAnswering(
+      () => new Response(null, { status: 503 }),
+      { replayPending: true, maxPendingReplays: Number.NaN },
+    );
+    for (let index = 0; index < 257; index += 1) {
+      await client.checkpoint(SIGNUP);
+    }
+    await client.flushPendingReplays();
+    expect(bodies.slice(257)).toEqual(bodies.slice(1, 257));
+  });
 });

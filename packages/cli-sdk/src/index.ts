@@ -23,4 +23,5 @@ export {
   detectCliStartedBy,
   getCliMachineId,
   getCliTrustHeaders,
+  type CliTrustHeaderOptions,
 } from './trust.js';

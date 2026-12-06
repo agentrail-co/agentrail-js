@@ -123,15 +123,17 @@ describe("a Self-Test run's token", () => {
   });
 });
 
-it('attaches the valid first-party cookie to an explicit form payload', () => {
-  document.cookie = 'agentrail_at=example.token; Path=/';
-  try {
-    expect(getActorToken()).toBe('example.token');
-    expect(attachActorToken(new FormData()).get('actorToken')).toBe(
-      'example.token',
-    );
-  } finally {
-    document.cookie = 'agentrail_at=; Path=/; Max-Age=0';
-  }
-  expect(attachActorToken(new FormData()).has('actorToken')).toBe(false);
+describe('Actor Trust form helpers', () => {
+  it('attaches the valid first-party cookie to an explicit form payload', () => {
+    document.cookie = 'agentrail_at=example.token; Path=/';
+    try {
+      expect(getActorToken()).toBe('example.token');
+      expect(attachActorToken(new FormData()).get('actorToken')).toBe(
+        'example.token',
+      );
+    } finally {
+      document.cookie = 'agentrail_at=; Path=/; Max-Age=0';
+    }
+    expect(attachActorToken(new FormData()).has('actorToken')).toBe(false);
+  });
 });

@@ -88,34 +88,38 @@ describe("a Node request's address", () => {
   });
 });
 
-it('prefers the MCP transport version and retains initialize capabilities', () => {
-  expect(
-    extractMcpTrustContext(
-      { 'MCP-Protocol-Version': '2025-11-25' },
-      {
-        protocolVersion: '2024-11-05',
-        capabilities: { roots: {} },
-      },
-    ),
-  ).toEqual({ mcpProtocolVersion: '2025-11-25', mcpCapabilities: ['roots'] });
-});
-
-it('passes the incoming request to a checkpoint and forwards configuration errors', async () => {
-  const incoming = await received({ cookie: 'agentrail_at=example.token' });
-  const error = new Error('example configuration error');
-  const next = vi.fn();
-  const checkpoint = vi
-    .fn<ReturnType<typeof createTrustClient>['checkpoint']>()
-    .mockRejectedValue(error);
-  const middleware = createTrustCheckpointMiddleware(
-    { checkpoint },
-    {
-      input: () => ({ surface: 'api', checkpoint: 'signup' }),
-    },
-  );
-  await middleware(incoming, new ServerResponse(incoming), next);
-  expect(checkpoint.mock.lastCall?.[0].incomingRequest?.headers).toMatchObject({
-    cookie: 'agentrail_at=example.token',
+describe('Node Actor Trust adapters', () => {
+  it('prefers the MCP transport version and retains initialize capabilities', () => {
+    expect(
+      extractMcpTrustContext(
+        { 'MCP-Protocol-Version': '2025-11-25' },
+        {
+          protocolVersion: '2024-11-05',
+          capabilities: { roots: {} },
+        },
+      ),
+    ).toEqual({ mcpProtocolVersion: '2025-11-25', mcpCapabilities: ['roots'] });
   });
-  expect(next).toHaveBeenCalledWith(error);
+
+  it('passes the incoming request to a checkpoint and forwards configuration errors', async () => {
+    const incoming = await received({ cookie: 'agentrail_at=example.token' });
+    const error = new Error('example configuration error');
+    const next = vi.fn();
+    const checkpoint = vi
+      .fn<ReturnType<typeof createTrustClient>['checkpoint']>()
+      .mockRejectedValue(error);
+    const middleware = createTrustCheckpointMiddleware(
+      { checkpoint },
+      {
+        input: () => ({ surface: 'api', checkpoint: 'signup' }),
+      },
+    );
+    await middleware(incoming, new ServerResponse(incoming), next);
+    expect(
+      checkpoint.mock.lastCall?.[0].incomingRequest?.headers,
+    ).toMatchObject({
+      cookie: 'agentrail_at=example.token',
+    });
+    expect(next).toHaveBeenCalledWith(error);
+  });
 });

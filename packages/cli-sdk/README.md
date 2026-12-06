@@ -189,3 +189,11 @@ Before 1.0, a minor version (0.1 to 0.2) may change what the package offers.
 ## Licence
 
 [Apache-2.0](https://github.com/agentrail-co/agentrail-js/blob/main/LICENSE).
+
+### Standalone Actor Trust headers
+
+Use `getCliTrustHeaders({ scope, env })` to attach the started-by and
+machine ID headers to requests you construct yourself. Use the same
+stable product scope as your CLI instrumentation. `detectCliStartedBy(env)`
+and `getCliMachineId(scope)` also work independently. Machine IDs are
+scoped per product and require no disk writes.

@@ -1,3 +1,4 @@
+import { timedOut } from './trust-timeout.js';
 import type { TrustAccountKind } from './trust-grants.js';
 import { newId } from './id.js';
 import {
@@ -52,7 +53,6 @@ export const TRUST_CHECKPOINT_KINDS = [
   'credential_created',
   'oauth_client_registered',
   'account_joined',
-  'quota_grant',
 ] as const;
 export type TrustCheckpointKind = (typeof TRUST_CHECKPOINT_KINDS)[number];
 
@@ -170,16 +170,13 @@ export interface TrustCheckpointInput {
   sessionHash?: string;
   egressHash?: string;
   targetResource?: {
-    kind: 'repo' | 'domain' | 'project' | 'webhook' | 'webhook_host' | 'other';
+    kind: 'repo' | 'domain' | 'project' | 'webhook_host';
     value: string;
   };
   provenance?: Partial<
     Record<
       'ip' | 'ja4' | 'webBotAuth' | 'emailVerified' | 'owner',
-      | 'edge_verified'
-      | 'customer_asserted'
-      | 'client_asserted'
-      | 'server_verified'
+      'customer_asserted' | 'client_asserted'
     >
   >;
   principalId?: string;
@@ -324,6 +321,8 @@ export interface TrustClientOptions {
 }
 
 export interface TrustClient {
+  invalidateGrant(accountId: string, accountKind?: TrustAccountKind): void;
+  invalidateGrantByHash(accountHash: string): void;
   getGrant(
     accountId: string,
     options?: TrustGrantOptions,
@@ -493,7 +492,6 @@ function requestFactsOf(
     ...(userAgent === undefined ? {} : { userAgent }),
     ...(headerNames.length === 0 ? {} : { headerNames }),
     ...(cli === null ? {} : { cliStartedBy: STARTED_BY[cli.mode] }),
-    ...(cli?.machineId === undefined ? {} : { cliMachineId: cli.machineId }),
     ...(mcpProtocolVersion === undefined ? {} : { mcpProtocolVersion }),
     ...(['agent', 'ci', 'script', 'terminal'].includes(cliStartedBy ?? '')
       ? { cliStartedBy: cliStartedBy as TrustCliStartedBy }
@@ -525,11 +523,9 @@ function requestFactsOf(
       4096,
       OPAQUE,
     ),
-    cliMachineId: bounded(
-      headerOf(headers, 'x-agentrail-cli-machine-id'),
-      128,
-      OPAQUE,
-    ),
+    cliMachineId:
+      cli?.machineId ??
+      bounded(headerOf(headers, 'x-agentrail-cli-machine-id'), 128, OPAQUE),
   };
   for (const field of Object.keys(observed) as (keyof typeof observed)[]) {
     const value = observed[field];
@@ -555,17 +551,6 @@ function bodyOf(
   defaultTrustedProxyHeaders: boolean,
 ): Omit<TrustCheckpointInput, 'incomingRequest' | 'trustedProxyHeaders'> {
   const { incomingRequest, trustedProxyHeaders, ...rest } = input;
-  if (rest.targetResource?.kind === 'webhook') {
-    rest.targetResource = { ...rest.targetResource, kind: 'webhook_host' };
-  }
-  if (rest.provenance !== undefined) {
-    rest.provenance = Object.fromEntries(
-      Object.entries(rest.provenance).map(([field, value]) => [
-        field,
-        value === 'server_verified' ? 'customer_asserted' : value,
-      ]),
-    );
-  }
   if (incomingRequest === undefined) return rest;
   const read = requestFactsOf(
     incomingRequest,
@@ -724,13 +709,6 @@ function degradedOutcome(): TrustDegradedOutcome {
   };
 }
 
-function timedOut(error: unknown): boolean {
-  return (
-    error instanceof DOMException &&
-    (error.name === 'TimeoutError' || error.name === 'AbortError')
-  );
-}
-
 /** A client for the checkpoint: create it once, on the server. */
 export function createTrustClient(options: TrustClientOptions): TrustClient {
   const {
@@ -785,7 +763,12 @@ export function createTrustClient(options: TrustClientOptions): TrustClient {
       }
       if (response.status !== 200) {
         await response.body?.cancel();
-        if (response.status >= 500 || response.status === 429) onTransient?.();
+        if (
+          response.status >= 500 ||
+          response.status === 429 ||
+          response.status === 408
+        )
+          onTransient?.();
         return degrade(
           'http_error',
           new TrustCheckpointHttpError(response.status),
@@ -795,10 +778,9 @@ export function createTrustClient(options: TrustClientOptions): TrustClient {
     } catch (error) {
       if (timedOut(error)) {
         onTransient?.();
-        return degrade('timeout', error as DOMException);
+        return degrade('timeout', error);
       }
       if (error instanceof SyntaxError) {
-        onTransient?.();
         return degrade('invalid_json', error);
       }
       // Fetch rejects with a TypeError only when the network failed.
@@ -810,7 +792,6 @@ export function createTrustClient(options: TrustClientOptions): TrustClient {
     }
     const verdict = verdictOf(payload);
     if (verdict === null) {
-      onTransient?.();
       return degrade(
         'invalid_response',
         new TrustCheckpointInvalidResponseError(
@@ -822,21 +803,41 @@ export function createTrustClient(options: TrustClientOptions): TrustClient {
   }
 
   const pending = new Map<string, string>();
-  const capacity = Math.max(
-    0,
-    Math.min(256, Math.floor(options.maxPendingReplays ?? 256)),
-  );
+  const maxPending = options.maxPendingReplays ?? 256;
+  const capacity = Number.isFinite(maxPending)
+    ? Math.max(0, Math.min(256, Math.floor(maxPending)))
+    : 256;
   let flush: Promise<void> | undefined;
   async function drain(): Promise<void> {
     for (const [id, body] of [...pending]) {
       if (pending.get(id) !== body) continue;
       const attempt = { retry: false };
-      await submit(body, () => {
-        attempt.retry = true;
-      });
+      try {
+        await submit(body, () => {
+          attempt.retry = true;
+        });
+      } catch (error) {
+        if (error instanceof TrustClientConfigError && pending.get(id) === body)
+          pending.delete(id);
+        throw error;
+      }
       if (!attempt.retry && pending.get(id) === body) pending.delete(id);
     }
   }
+
+  const grants = createGrantReader({
+    endpoint: endpoint.replace(/\/+$/u, ''),
+    request: (url, headers) =>
+      send(url, {
+        headers: { ...headers, authorization: `Bearer ${secretKey}` },
+        redirect: 'manual',
+        signal: AbortSignal.timeout(timeoutMs),
+      }),
+    capacity: options.grantCacheSize ?? 256,
+    ttlMs: options.grantTtlMs ?? 30_000,
+    configError: (status) => new TrustClientConfigError(status),
+    report: degrade,
+  });
 
   return {
     async checkpoint(input) {
@@ -845,7 +846,9 @@ export function createTrustClient(options: TrustClientOptions): TrustClient {
         return submit(JSON.stringify(payload));
       const id = payload.idempotencyKey ?? newId();
       const body = JSON.stringify({ ...payload, idempotencyKey: id });
+      const attempt = { retry: false };
       const outcome = await submit(body, () => {
+        attempt.retry = true;
         if (pending.has(id)) return;
         if (pending.size >= capacity) {
           for (const oldest of pending.keys()) {
@@ -855,7 +858,7 @@ export function createTrustClient(options: TrustClientOptions): TrustClient {
         }
         pending.set(id, body);
       });
-      if (!outcome.degraded) pending.delete(id);
+      if (!attempt.retry) pending.delete(id);
       return outcome;
     },
     flushPendingReplays() {
@@ -864,19 +867,7 @@ export function createTrustClient(options: TrustClientOptions): TrustClient {
       });
       return flush;
     },
-    getGrant: createGrantReader({
-      endpoint: endpoint.replace(/\/+$/u, ''),
-      request: (url, headers) =>
-        send(url, {
-          headers: { ...headers, authorization: `Bearer ${secretKey}` },
-          redirect: 'manual',
-          signal: AbortSignal.timeout(timeoutMs),
-        }),
-      capacity: options.grantCacheSize ?? 256,
-      ttlMs: options.grantTtlMs ?? 30_000,
-      configError: (status) => new TrustClientConfigError(status),
-      report: degrade,
-    }),
+    ...grants,
   };
 }
 

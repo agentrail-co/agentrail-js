@@ -1,7 +1,15 @@
+import { timedOut } from './trust-timeout.js';
 import type { TrustDegradedReason } from './trust.js';
 
 export type TrustAccountKind = 'user' | 'org';
-export type TrustGrantState = 'active' | 'restricted' | 'revoked';
+const GRANT_STATES = [
+  'provisional',
+  'sandbox',
+  'granted',
+  'withheld',
+  'revoked',
+] as const;
+export type TrustGrantState = (typeof GRANT_STATES)[number];
 
 export interface TrustGrantDto {
   accountHash: string;
@@ -13,7 +21,6 @@ export interface TrustGrantDto {
   evidenceClusterIds: string[];
   lastCheckpointId: string | null;
   createdAt: string;
-  updatedAt: string;
 }
 
 export type TrustGrantOutcome =
@@ -62,7 +69,7 @@ function timestamp(value: unknown): boolean {
 }
 
 function state(value: unknown): boolean {
-  return value === 'active' || value === 'restricted' || value === 'revoked';
+  return GRANT_STATES.some((state) => state === value);
 }
 
 function account(value: RecordValue): boolean {
@@ -85,8 +92,7 @@ function grantOf(value: unknown): TrustGrantDto | null {
     !Array.isArray(value.evidenceClusterIds) ||
     !value.evidenceClusterIds.every(uuid) ||
     !(value.lastCheckpointId === null || uuid(value.lastCheckpointId)) ||
-    !timestamp(value.createdAt) ||
-    !timestamp(value.updatedAt)
+    !timestamp(value.createdAt)
   )
     return null;
   return value as unknown as TrustGrantDto;
@@ -168,6 +174,7 @@ export function createGrantReader({
     accountId: string,
     accountKind: TrustAccountKind,
     entry: Entry | undefined,
+    isCurrent: () => boolean,
   ): Promise<TrustGrantOutcome> {
     function unavailable(
       reason: TrustDegradedReason,
@@ -191,15 +198,14 @@ export function createGrantReader({
     } catch (error) {
       if (error instanceof SyntaxError)
         return unavailable('invalid_json', error);
-      if (
-        error instanceof DOMException &&
-        (error.name === 'TimeoutError' || error.name === 'AbortError')
-      )
-        return unavailable('timeout', error);
+      if (timedOut(error)) return unavailable('timeout', error);
       if (error instanceof TypeError)
         return unavailable('network_error', error);
       throw error;
     }
+
+    if (!isCurrent() && response.status !== 401 && response.status !== 403)
+      return { degraded: true, grant: null, fromCache: false };
 
     switch (response.status) {
       case 401:
@@ -246,7 +252,7 @@ export function createGrantReader({
     }
   }
 
-  return async function getGrant(
+  async function getGrant(
     accountId: string,
     { accountKind = 'user', bypassCache = false }: TrustGrantOptions = {},
   ): Promise<TrustGrantOutcome> {
@@ -259,11 +265,37 @@ export function createGrantReader({
 
     let pending = reads.get(key);
     if (pending === undefined) {
-      pending = readGrant(key, accountId, accountKind, entry).finally(() => {
-        reads.delete(key);
+      const read: Promise<TrustGrantOutcome> = readGrant(
+        key,
+        accountId,
+        accountKind,
+        entry,
+        () => reads.get(key) === read,
+      ).finally(() => {
+        if (reads.get(key) === read) reads.delete(key);
       });
+      pending = read;
       reads.set(key, pending);
     }
     return structuredClone(await pending);
+  }
+
+  return {
+    getGrant,
+    invalidateGrant(
+      accountId: string,
+      accountKind: TrustAccountKind = 'user',
+    ): void {
+      const key = `${accountKind}:${accountId}`;
+      cache.delete(key);
+      reads.delete(key);
+    },
+    invalidateGrantByHash(accountHash: string): void {
+      for (const [key, entry] of cache) {
+        if (entry.grant.accountHash === accountHash) cache.delete(key);
+      }
+      // An in-flight response may be the first one to tell us the hash.
+      reads.clear();
+    },
   };
 }

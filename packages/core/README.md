@@ -80,3 +80,19 @@ if (agentAnswer !== null)
 ## Licence
 
 [Apache-2.0](https://github.com/agentrail-co/agentrail-js/blob/main/LICENSE).
+
+### Grant cache and checkpoint replays
+
+Use `client.getGrant(accountId, { accountKind: 'org' })` for a standing
+organization decision. The default kind is `user`. Set `bypassCache: true`
+to revalidate immediately. A transient failure can return a cached grant
+with `fromCache: true`.
+
+After verifying a webhook with `verifyTrustWebhook`, parse its body with
+`parseTrustGrantRevokedWebhook` and pass the event's `accountHash` to
+`client.invalidateGrantByHash(accountHash)`. Use
+`client.invalidateGrant(accountId, accountKind)` when the account ID is known.
+
+Set `replayPending: true` to keep transiently failed checkpoints in memory
+with their original idempotency keys. Call `client.flushPendingReplays()`
+to retry them. The queue holds up to 256 bodies by default.

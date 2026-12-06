@@ -81,3 +81,16 @@ Before 1.0, a minor version (0.1 to 0.2) may change what the package offers.
 ## Licence
 
 [Apache-2.0](https://github.com/agentrail-co/agentrail-js/blob/main/LICENSE).
+
+## Forwarding Actor Trust headers
+
+`createTrustEdgeGate({ workspaceId })` returns an async function that
+prepares headers for the origin. It preserves Web Bot Auth signatures,
+`X-Agentrail-Self-Test`, and the `agentrail_at` cookie and strips inbound
+edge attestations.
+
+Agentrail-operated gateways can configure a workspace
+`edgeAttestationSecret` to verify Web Bot Auth locally and sign a
+30-second proof. Keep platform attestation keys out of customer tenants.
+The optional `authority` sets the public authority when the gateway
+rewrites the request URL.

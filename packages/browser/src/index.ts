@@ -191,9 +191,16 @@ export function start(options: BrowserOptions): Agentrail {
       selfTestTokenOf(new URL(window.location.href), null),
     ),
   );
+  let tokenStorage: Pick<Storage, 'getItem' | 'setItem'> | null = null;
+  try {
+    tokenStorage = window.sessionStorage;
+  } catch {
+    tokenStorage = null;
+  }
   const tokens = createActorTokens(document, {
     domain: options.sessionCookieDomain,
     secure: isSecure(window),
+    storage: tokenStorage,
   });
   const firstParty = new Set([
     window.location.origin,
@@ -234,8 +241,12 @@ export function start(options: BrowserOptions): Agentrail {
       beforeSend();
     },
     selfTestToken,
+    trustForFlush: () => {
+      if (!tokens.needsRefresh(now())) return undefined;
+      return tokens.latest === undefined ? {} : { baseToken: tokens.latest };
+    },
     onTrustToken: (token, kind) => {
-      tokens.keep(token, kind);
+      tokens.keep(token, kind, now());
     },
   });
   let cadence: Cadence | null = null;
@@ -438,13 +449,14 @@ export function start(options: BrowserOptions): Agentrail {
     ),
     async getToken(tokenOptions) {
       if (stopped || cadence === null) return tokens.latest ?? null;
+      const baseToken = tokens.base ?? tokens.latest;
       const trust: Omit<BrowserTrust, 'selfTestToken'> = {
-        ...(tokens.base === undefined ? {} : { baseToken: tokens.base }),
+        ...(baseToken === undefined ? {} : { baseToken }),
         cadence: cadence.summary(now()),
       };
       const token = await transport.submit(
         trust,
-        tokenOptions?.timeoutMs ?? 300,
+        tokenOptions?.timeoutMs ?? 800,
       );
       return token ?? tokens.latest ?? null;
     },

@@ -763,7 +763,7 @@ export function createTrustClient(
   const {
     endpoint = DEFAULT_TRUST_ENDPOINT,
     secretKey,
-    timeoutMs = 400,
+    timeoutMs = 1000,
     fetch: send = globalThis.fetch,
     trustedProxyHeaders = false,
   } = options;

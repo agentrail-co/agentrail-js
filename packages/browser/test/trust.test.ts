@@ -98,6 +98,32 @@ describe('the actor token', () => {
       'BrowserCollectorUnavailableError',
     ]);
   });
+
+  // Fails if a default install without fingerprint/behaviour omits `trust: {}`
+  // on initial load, or if a multi-page navigation drops the cookie token on submit.
+  it('requests an initial base token without fingerprint and carries the cookie token on submit', async () => {
+    const site = onPage({}, (url) =>
+      url === COLLECTOR ? answered('tok.base-default') : new Response('{}'),
+    );
+    site.agentrail.flush();
+    await settled();
+    const first = (await site.calls()).at(0);
+    expect(first?.trust).toEqual({});
+    expect(cookie('agentrail_at')).toBe('tok.base-default');
+    site.agentrail.stop();
+
+    // Simulate a second page in the same tab where only the cookie exists in memory.
+    let submits = 0;
+    const nextPage = onPage({ behaviour: true }, (url) => {
+      if (url !== COLLECTOR) return new Response('{}');
+      submits += 1;
+      return answered(`tok.final-${String(submits)}`);
+    });
+    await nextPage.agentrail.ready;
+    await expect(nextPage.agentrail.getToken()).resolves.toBe('tok.final-1');
+    const submitCall = (await nextPage.calls()).at(-1);
+    expect(submitCall?.trust?.baseToken).toBe('tok.base-default');
+  });
 });
 
 describe("a Self-Test run's token", () => {
@@ -119,7 +145,11 @@ describe("a Self-Test run's token", () => {
 
     window.history.replaceState(null, '', '/signup?agentrail_self_test=');
     const plain = onPage();
-    expect((await plain.sent()).map((call) => call.trust)).toEqual([undefined]);
+    const plainCalls = await plain.sent();
+    expect(plainCalls.map((call) => call.trust?.selfTestToken)).toEqual([
+      undefined,
+    ]);
+    expect(plainCalls.map((call) => call.trust)).toEqual([{}]);
   });
 });
 

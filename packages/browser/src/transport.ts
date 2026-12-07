@@ -57,6 +57,13 @@ export interface TransportOptions {
   /** An Agentrail Self-Test run's token: every call carries it. */
   readonly selfTestToken?: string | undefined;
   /**
+   * Optional trust payload attached to a fetch flush when no fingerprint is
+   * already queued (e.g. `{}` to mint an initial base token, or `{ baseToken }`
+   * to refresh a near-expiry token).
+   */
+  readonly trustForFlush?:
+    (() => Omit<BrowserTrust, 'selfTestToken'> | undefined) | undefined;
+  /**
    * Told of each actor token the collector answered a fetch with: `final`
    * for a submit's, `base` for any other call's. A beacon's answer is never
    * read.
@@ -254,10 +261,25 @@ export function createTransport(options: TransportOptions): Transport {
 
   function send(how: 'fetch' | 'beacon'): void {
     gather();
+    const packed = calls();
+    if (
+      how === 'fetch' &&
+      packed.length > 0 &&
+      packed.every((call) => call.fingerprints.length === 0)
+    ) {
+      const extraTrust = options.trustForFlush?.();
+      const last = packed.at(-1);
+      if (extraTrust !== undefined && last !== undefined) {
+        packed[packed.length - 1] = {
+          ...last,
+          trust: { ...base.trust, ...extraTrust },
+        };
+      }
+    }
     // A page's budget for beacons can be full (its own `keepalive` calls
     // take it too): what the browser would not queue stays queued, in the
     // order it came, for a page that comes back to send.
-    const refused = calls().filter((call) => !deliver(call, how));
+    const refused = packed.filter((call) => !deliver(call, how));
     events = refused.flatMap((call) => call.events);
     behaviour = refused.flatMap((call) => call.behaviour);
     fingerprints = refused.flatMap((call) => call.fingerprints);

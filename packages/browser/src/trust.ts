@@ -23,6 +23,9 @@ import type { Page } from './wire.js';
 
 /** What the collector's tokens are written in (base64url parts and dots), within what it takes. */
 const ACTOR_TOKEN = /^[A-Za-z0-9._-]{1,4096}$/u;
+/** Refresh a base token 3 minutes before its 15-minute server TTL expires. */
+export const ACTOR_TOKEN_REFRESH_MS = 12 * 60 * 1000;
+const ISSUED_AT_KEY = 'agentrail_at_issued_at';
 
 /** A token the collector answered with, or undefined for one this page will not keep. */
 export function readActorToken(value: unknown): string | undefined {
@@ -36,8 +39,36 @@ export interface ActorTokens {
   readonly base: string | undefined;
   /** The latest token of any kind, or the cookie's from an earlier page. */
   readonly latest: string | undefined;
+  /** Whether the page has no token yet, or its token is near its 15-minute expiry. */
+  needsRefresh(nowMs: number): boolean;
   /** Keeps a token the collector answered with; `final` for a submit's. */
-  keep(token: string, kind: 'base' | 'final'): void;
+  keep(token: string, kind: 'base' | 'final', nowMs?: number): void;
+}
+
+function readStoredIssuedAt(
+  storage: Pick<Storage, 'getItem'> | null | undefined,
+): number | null {
+  if (storage == null) return null;
+  try {
+    const raw = storage.getItem(ISSUED_AT_KEY);
+    if (raw === null) return null;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredIssuedAt(
+  storage: Pick<Storage, 'setItem'> | null | undefined,
+  nowMs: number,
+): void {
+  if (storage == null) return;
+  try {
+    storage.setItem(ISSUED_AT_KEY, String(nowMs));
+  } catch {
+    // Storage may be disabled in private browsing; in-memory tracking still holds.
+  }
 }
 
 /**
@@ -47,10 +78,16 @@ export interface ActorTokens {
  */
 export function createActorTokens(
   document: Document,
-  options: { readonly domain?: string | undefined; readonly secure: boolean },
+  options: {
+    readonly domain?: string | undefined;
+    readonly secure: boolean;
+    readonly storage?: Pick<Storage, 'getItem' | 'setItem'> | null | undefined;
+  },
 ): ActorTokens {
   let base: string | undefined;
   let latest = readActorToken(cookieOf(document, ACTOR_TOKEN_COOKIE));
+  let issuedAt =
+    latest === undefined ? null : readStoredIssuedAt(options.storage);
   const attributes = [
     'Path=/',
     'SameSite=Lax',
@@ -64,9 +101,15 @@ export function createActorTokens(
     get latest() {
       return latest;
     },
-    keep(token, kind) {
+    needsRefresh(nowMs) {
+      if (latest === undefined) return true;
+      return issuedAt !== null && nowMs - issuedAt >= ACTOR_TOKEN_REFRESH_MS;
+    },
+    keep(token, kind, nowMs = Date.now()) {
       if (kind === 'base') base = token;
       latest = token;
+      issuedAt = nowMs;
+      writeStoredIssuedAt(options.storage, nowMs);
       document.cookie = `${ACTOR_TOKEN_COOKIE}=${token}; ${attributes}`;
     },
   };

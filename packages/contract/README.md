@@ -1,6 +1,6 @@
 # The collector's contract
 
-`sdk-contract.json` is what the Argus collector takes and how its engine
+`sdk-contract.json` is what the Agentrail collector takes and how its engine
 reads a marker:
 
 - `ingestRequest`: the body of `POST /ingest/events`, as JSON Schema;
@@ -24,23 +24,17 @@ reads a marker:
 - Actor Trust's additions: an event's `selfTestToken` and `cli.machineId`,
   and a browser call's `trust` (`baseToken`, `cadence`, `selfTestToken`).
 
-The engine is private to Argus, so these packages' tests check what they
-build against this file instead (`src/index.ts`). This package is never
-published.
+These packages' tests check what they build against this contract snapshot
+(`src/index.ts`). This package is never published.
 
 ## Where it comes from
 
-Argus writes it (`apps/api/sdk-contract.json`, kept current by
+Agentrail's API writes it (`apps/api/sdk-contract.json`, kept current by
 `apps/api/test/sdk-contract.test.ts`). It is copied here byte for byte and
 never edited here.
 
-Taken from Argus `main` at `fa9efbaa3` with the Actor Trust additions of
-commit `1112f3d02` (on the stacked `t3/actor-trust-pr*`
-branches, not yet on `main`), joined as `git merge-file` joins them: the
-file Argus will write once that stack takes `main` (sha256
-`10778bdca9aa0551171b317fdfc0f70800a3cf595b91607d55854fb1864d379d`). Copy
-it again from Argus `main` once the stack is merged.
+Current snapshot SHA-256: `10778bdca9aa0551171b317fdfc0f70800a3cf595b91607d55854fb1864d379d`.
 
-To take a newer one: copy argus's `apps/api/sdk-contract.json` over this
-file, change the commit above, and run `pnpm test`. A test that fails then
+To take a newer one: copy Agentrail's `apps/api/sdk-contract.json` over this
+file, update the SHA-256 above, and run `pnpm test`. A test that fails then
 is a change these packages must follow.

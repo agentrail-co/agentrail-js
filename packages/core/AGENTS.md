@@ -10,11 +10,11 @@ Node, browsers. What it offers: [README.md](README.md).
 
 ## Rules no machine can check
 
-- The event, the marker arithmetic and reading, and the hash are the
-  engine's, kept here without importing it: the engine is private to Argus, and this ships
-  to customers. `test/parity.test.ts` proves they agree with the contract
-  Argus writes (`packages/contract`). A change to any of them starts in
-  Argus.
+- The event, the marker arithmetic and reading, and the hash mirror the
+  Agentrail collector without importing server code, since this ships to
+  customers. `test/parity.test.ts` proves they agree with the contract
+  snapshot (`packages/contract`). A change to any of them starts in the
+  Agentrail collector.
 - An address or a principal's id leaves a component only as `keyedHash` with
   the workspace's hash key. Never send one as it is, and never put the hash
   key in a page.

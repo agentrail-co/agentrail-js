@@ -29,6 +29,8 @@ Each package needs Node 22 or later to install. Your credentials come from
 
 ## Quick start
 
+> **Using a coding agent?** Run `npx agentrail-skills@latest` (from [agentrail-skills](https://github.com/agentrail-co/agentrail-skills)) and tell Claude Code, Codex, Cursor, or Antigravity **"Set up Agentrail"** to wire up the right SDK for this repo automatically.
+
 **Edge, on Cloudflare Workers** (`npm install agentrail-edge`):
 
 ```js

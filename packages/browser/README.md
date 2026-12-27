@@ -74,7 +74,7 @@ as a form is submitted: it sends a summary of how the page was used
 (clicks with and without a pointer path, mouse moves the browser did not
 coalesce, typing timings, fields filled by a script; counts and medians,
 never a key or a value) with the page-load token, and resolves with the
-token the collector finalized, within 300 ms by default. It never rejects:
+token the collector finalized, within 800 ms by default. It never rejects:
 
 ```js
 const agentrail = start({ key: 'ajp_…', collector: '…', behaviour: true });

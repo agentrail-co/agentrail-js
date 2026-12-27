@@ -37,7 +37,7 @@ collector's own tests. The open-source collector's is
 the same file without Actor Trust's additions, so do not copy that one here.
 This one is copied byte for byte and never edited here.
 
-Current snapshot SHA-256: `71ad9cf6d934196dd9ce5e3d384beb91367cc5ec57252fafa6221cef74d25ea4`.
+Current snapshot SHA-256: `e2d8a086a7c54df63e8978bdbffa7bd79d80cae9d6c9d9cc6275ca7bc5b92468`.
 
 To take a newer one: copy the hosted collector's `sdk-contract.json` over this
 file, update the SHA-256 above, and run `pnpm test`. A test that fails then

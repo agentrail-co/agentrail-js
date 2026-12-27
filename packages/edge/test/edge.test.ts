@@ -422,8 +422,8 @@ describe('the edge', () => {
   // it), writes it only when minting one (the browser would drop a busy
   // visitor's session 30 minutes after their first request), keeps a
   // session the edge could not have minted or one a day old (a session
-  // would never end), or names the old session as the new one's previous
-  // (the engine would join the two again).
+  // would never end), names the old session as the new one's previous (the
+  // engine would join the two again), or reports the new one as returned.
   it('keeps a session for another idle timeout on every answer, and starts an unlinked new one for a session it could not have set or a day old', async () => {
     const { send, events } = edgeBefore(() => new Response('ok'));
     const first = await send(new Request(`https://${DOCS}/`));
@@ -437,7 +437,11 @@ describe('the edge', () => {
     );
     expect(again.headers.get('set-cookie')).toBe(kept);
 
-    expect(events[1]?.session).toEqual({ id: session, previousId: null });
+    expect(events[1]?.session).toEqual({
+      id: session,
+      previousId: null,
+      source: 'cookie',
+    });
 
     const dayOld = newSessionId(Date.now() - 25 * 60 * 60 * 1000);
     for (const replaced of ['chosen-by-me', crypto.randomUUID(), dayOld]) {
@@ -452,8 +456,44 @@ describe('the edge', () => {
         sessionStartOf(started?.id ?? ''),
         replaced,
       ).toBeGreaterThanOrEqual(minted);
-      expect(started?.previousId, replaced).toBeNull();
+      expect(started, replaced).toMatchObject({
+        previousId: null,
+        source: 'ephemeral',
+      });
     }
+  });
+
+  // Fails if someone reports an id the edge made for a request as one the
+  // browser returned: a client that keeps no cookies gets a new id on every
+  // request, so its one visit would read as that many visitors. Fails too if
+  // a returned id is not reported as one: two browsers behind one address
+  // would then read as one visitor. Concurrent first requests each get an id
+  // and the browser keeps the last, so only the one it sends back counts.
+  it('says whether a session was returned in the cookie or made for the request', async () => {
+    const { send, events } = edgeBefore(() => new Response('ok'));
+    const visit = (cookie?: string) =>
+      send(
+        new Request(
+          `https://${DOCS}/`,
+          cookie === undefined ? {} : { headers: { cookie } },
+        ),
+      );
+    for (let request = 0; request < 5; request += 1) await visit();
+    expect(events.map(({ session }) => session?.source)).toEqual(
+      Array.from({ length: 5 }, () => 'ephemeral'),
+    );
+    expect(new Set(events.map(({ session }) => session?.id)).size).toBe(5);
+
+    events.length = 0;
+    await Promise.all([visit(), visit()]);
+    const kept = events[1]?.session?.id ?? '';
+    await visit(`agentrail_session=${kept}`);
+    expect(events.map(({ session }) => session?.source)).toEqual([
+      'ephemeral',
+      'ephemeral',
+      'cookie',
+    ]);
+    expect(events[2]?.session?.id).toBe(kept);
   });
 
   // Fails if someone drops either option on the way to the cookie: a site's
@@ -520,31 +560,35 @@ describe('the edge', () => {
   // visit cookie a CLI never sends back, sends the session unhashed, or lets
   // the header off the event: a CLI's runs would each be a journey of their
   // own, or its session would leave the customer as the CLI gave it. Fails
-  // too if a header that does not read sets anything, or the origin stops
-  // being sent it (its server SDK reads it as well).
+  // too if a header that does not read sets anything, the origin stops being
+  // sent it (its server SDK reads it as well), or a visit cookie sent with it
+  // is what the session is said to come from.
   it("records what a CLI's header says, and the session it named, keyed and by day", async () => {
     const { send, events, forwarded } = edgeBefore(() => new Response('{}'));
     const { header, unread } = CLI_HEADER_CONTRACT.vectors;
-    const request = () =>
+    const request = (headers: Record<string, string> = {}) =>
       new Request(`https://${APP}/v1/deployments`, {
         method: 'POST',
-        headers: { 'x-agentrail-cli': header.value },
+        headers: { 'x-agentrail-cli': header.value, ...headers },
         body: '{}',
       });
     await send(request());
-    await send(request());
+    await send(
+      request({ cookie: `agentrail_session=${newSessionId(Date.now())}` }),
+    );
     for (const value of unread.filter((text) => text !== ''))
       await send(
         new Request(`https://${APP}/v1/deployments`, {
           headers: { 'x-agentrail-cli': value },
         }),
       );
-    const [first, second, ...rest] = events;
+    const [first, second, ...rest] = events.splice(0);
     const day = Math.floor((first?.start ?? 0) / (24 * 60 * 60 * 1000));
     const hash = await keyedHash(HASH_KEY, header.reads.session);
     expect(first?.session).toEqual({
       id: `cli:${hash}:${String(day)}`,
       previousId: null,
+      source: 'cli',
     });
     expect(second?.session).toEqual(first?.session);
     expect(first?.cli).toEqual({
@@ -564,12 +608,27 @@ describe('the edge', () => {
       field: 'session.id',
       reason: 'keyed_hash',
     });
-    expect(JSON.stringify(events)).not.toContain(header.reads.session);
+    expect(JSON.stringify([first, second, rest])).not.toContain(
+      header.reads.session,
+    );
     for (const event of rest) {
       expect(event.cli).toBeUndefined();
       expect(event.session?.id.startsWith('cli:')).toBe(false);
+      expect(event.session?.source).toBe('ephemeral');
     }
     expect(rest).toHaveLength(unread.length - 1);
+    const visit = newSessionId(Date.now());
+    await send(
+      request({
+        'x-agentrail-cli': unread.find((text) => text !== '') ?? '',
+        cookie: `agentrail_session=${visit}`,
+      }),
+    );
+    expect(events[0]?.session).toEqual({
+      id: visit,
+      previousId: null,
+      source: 'cookie',
+    });
     expect(forwarded[0]?.headers.get('x-agentrail-cli')).toBe(header.value);
   });
 

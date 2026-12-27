@@ -67,6 +67,25 @@ isolate answers then share calls to the collector. On Vercel, use
 `vercel({ waitUntil, origin })` in Routing Middleware; the guide has the full
 example.
 
+## Sites on more than one host
+
+A session stays on the host that set it unless you say otherwise. When
+visitors move between your hosts, such as `docs.example.com` and
+`app.example.com`, set `sessionCookieDomain`:
+
+```js
+createEdge({
+  // ...
+  sessionCookieDomain: 'example.com',
+});
+```
+
+Without it, one browser holds a session on each host, and Agentrail reads its
+one visit as two journeys. From 0.8.0 each request says whether the browser
+sent its session back or the edge made it for that request, and Agentrail
+keeps two sessions that browsers sent back apart. If you also run the browser
+script, give it the same domain.
+
 ## Documentation
 
 | Topic                                                                | Guide                                                                                   |

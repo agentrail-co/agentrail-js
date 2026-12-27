@@ -582,7 +582,7 @@ describe('the edge', () => {
           headers: { 'x-agentrail-cli': value },
         }),
       );
-    const [first, second, ...rest] = events;
+    const [first, second, ...rest] = events.splice(0);
     const day = Math.floor((first?.start ?? 0) / (24 * 60 * 60 * 1000));
     const hash = await keyedHash(HASH_KEY, header.reads.session);
     expect(first?.session).toEqual({
@@ -608,12 +608,27 @@ describe('the edge', () => {
       field: 'session.id',
       reason: 'keyed_hash',
     });
-    expect(JSON.stringify(events)).not.toContain(header.reads.session);
+    expect(JSON.stringify([first, second, rest])).not.toContain(
+      header.reads.session,
+    );
     for (const event of rest) {
       expect(event.cli).toBeUndefined();
       expect(event.session?.id.startsWith('cli:')).toBe(false);
+      expect(event.session?.source).toBe('ephemeral');
     }
     expect(rest).toHaveLength(unread.length - 1);
+    const visit = newSessionId(Date.now());
+    await send(
+      request({
+        'x-agentrail-cli': unread.find((text) => text !== '') ?? '',
+        cookie: `agentrail_session=${visit}`,
+      }),
+    );
+    expect(events[0]?.session).toEqual({
+      id: visit,
+      previousId: null,
+      source: 'cookie',
+    });
     expect(forwarded[0]?.headers.get('x-agentrail-cli')).toBe(header.value);
   });
 

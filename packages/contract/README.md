@@ -21,6 +21,8 @@ reads a marker:
   members, how it is read, how a CLI derives its session) and vectors every
   writer and reader checks; `otlp.cliAttributes` and `otlp.cliSpans` are what
   a server SDK sends for it.
+- `webBotAuth`: the hosts whose signed agents the collector recognizes, and
+  which of their key directories an SDK may read without being asked to.
 - Actor Trust's additions: an event's `selfTestToken` and `cli.machineId`,
   and a browser call's `trust` (`baseToken`, `cadence`, `selfTestToken`).
 
@@ -29,12 +31,14 @@ These packages' tests check what they build against this contract snapshot
 
 ## Where it comes from
 
-Agentrail's API writes it (`apps/api/sdk-contract.json`, kept current by
-`apps/api/test/sdk-contract.test.ts`). It is copied here byte for byte and
-never edited here.
+It is the contract of the collector Agentrail hosts, written by that
+collector's own tests. The open-source collector's is
+[`apps/api/sdk-contract.json`](https://github.com/agentrail-co/agentrail/blob/main/apps/api/sdk-contract.json),
+the same file without Actor Trust's additions, so do not copy that one here.
+This one is copied byte for byte and never edited here.
 
-Current snapshot SHA-256: `10778bdca9aa0551171b317fdfc0f70800a3cf595b91607d55854fb1864d379d`.
+Current snapshot SHA-256: `e2d8a086a7c54df63e8978bdbffa7bd79d80cae9d6c9d9cc6275ca7bc5b92468`.
 
-To take a newer one: copy Agentrail's `apps/api/sdk-contract.json` over this
+To take a newer one: copy the hosted collector's `sdk-contract.json` over this
 file, update the SHA-256 above, and run `pnpm test`. A test that fails then
 is a change these packages must follow.

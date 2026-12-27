@@ -1,5 +1,5 @@
 dist
 pnpm-lock.yaml
-# Argus's apps/api/sdk-contract.json, copied byte for byte: argus's test owns
-# its format.
+# The hosted collector's contract, copied byte for byte: its own test owns its
+# format.
 packages/contract/sdk-contract.json

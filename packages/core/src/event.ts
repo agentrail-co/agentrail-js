@@ -96,6 +96,13 @@ export interface AgentrailEvent {
   readonly session: {
     readonly id: string;
     readonly previousId: string | null;
+    /**
+     * Where the edge got the id: `cookie`, sent back by the caller;
+     * `ephemeral`, made for this request; `cli`, from a CLI's header. Only a
+     * returned one is evidence of one visitor across requests. The browser
+     * script leaves it out: the collector takes it from no page.
+     */
+    readonly source?: 'cookie' | 'ephemeral' | 'cli';
   } | null;
   readonly http: {
     readonly method: string;

@@ -229,6 +229,9 @@ export interface Edge {
   handle(request: Request, adapter: EdgeAdapter): Promise<Response>;
 }
 
+/** A session id with where this request got it, decided where the id is chosen. */
+type Session = NonNullable<AgentrailEvent['session']>;
+
 interface Observed {
   status: number | null;
   location: string | null;
@@ -507,7 +510,7 @@ export function createEdge(options: EdgeOptions): Edge {
   async function cliOf(
     request: RequestHead,
     start: number,
-  ): Promise<{ facts: CliFacts; session: string } | null> {
+  ): Promise<{ facts: CliFacts; session: Session } | null> {
     const header = readCliHeader(request.headers.get(CLI_HEADER));
     if (header === null) return null;
     const hash = await keyedHash(hashKey, header.session);
@@ -528,7 +531,11 @@ export function createEdge(options: EdgeOptions): Edge {
           ? {}
           : { machineId: header.machineId }),
       },
-      session: `cli:${hash}:${String(Math.floor(start / DAY_MS))}`,
+      session: {
+        id: `cli:${hash}:${String(Math.floor(start / DAY_MS))}`,
+        previousId: null,
+        source: 'cli',
+      },
     };
   }
 
@@ -542,7 +549,7 @@ export function createEdge(options: EdgeOptions): Edge {
     end: number;
     span: SpanContext;
     caller: SpanContext | null;
-    session: string;
+    session: Session;
     seen: readonly string[];
     observed: Observed;
   }): Promise<AgentrailEvent> {
@@ -583,7 +590,7 @@ export function createEdge(options: EdgeOptions): Edge {
         subtreeSpanIds: [],
         links: input.caller === null ? [] : [input.caller],
       },
-      session: { id: cli?.session ?? input.session, previousId: null },
+      session: cli?.session ?? input.session,
       http: {
         method: request.method,
         host,
@@ -752,9 +759,12 @@ export function createEdge(options: EdgeOptions): Edge {
       // A session a day old starts the next, which names no previous one:
       // the engine would join the two again. One idle too long the browser
       // has already dropped.
-      const session =
-        cookie.read(request.headers.get('cookie') ?? '', start) ??
-        newSessionId(start);
+      const returned = cookie.read(request.headers.get('cookie') ?? '', start);
+      const session: Session = {
+        id: returned ?? newSessionId(start),
+        previousId: null,
+        source: returned === null ? 'ephemeral' : 'cookie',
+      };
       const observed: Observed = {
         status: null,
         location: null,
@@ -781,7 +791,7 @@ export function createEdge(options: EdgeOptions): Edge {
         withCookie.headers.delete(TRACE_HANDOFF_HEADER);
         withCookie.headers.append(
           'set-cookie',
-          cookie.write(session, url.protocol === 'https:'),
+          cookie.write(session.id, url.protocol === 'https:'),
         );
         return withCookie;
       } finally {

@@ -171,6 +171,8 @@ const TOKEN_LIMIT = 16 * 1024;
 const JWKS_LIMIT = 64 * 1024;
 const MIN_KEYS_TTL_SECONDS = 10;
 const MAX_KEYS_TTL_SECONDS = 300;
+/** How long a failed read of the keys is not tried again while there are none to use. */
+const KEYS_RETRY_MS = 1000;
 /** The most `baggage`, and the most `tracestate`, one call passes on, as the gateway's own. */
 const CONTEXT_LIMIT = 8192;
 const BAGGAGE_MEMBERS = 64;
@@ -218,13 +220,37 @@ type Json = Readonly<Record<string, unknown>>;
 function isObject(value: unknown): value is Json {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
-/** The JSON object a JWS segment holds, or undefined when it holds none. */
+/**
+ * Whether an object anywhere in `text`, which JSON.parse read as `value`,
+ * names a member twice. JSON.parse keeps the last one alone, so there are
+ * then more names in the text than in the value.
+ */
+function repeatsMember(text: string, value: unknown): boolean {
+  let written = 0;
+  for (const [, colon] of text.matchAll(/"(?:[^"\\]|\\.)*"(\s*:)?/gu))
+    if (colon !== undefined) written += 1;
+  let kept = 0;
+  // Grows as it is walked: nesting is the sender's to choose, so no recursion.
+  const values = [value];
+  for (const next of values) {
+    if (typeof next !== 'object' || next === null) continue;
+    const members: unknown[] = Object.values(next);
+    if (!Array.isArray(next)) kept += members.length;
+    for (const member of members) values.push(member);
+  }
+  return written !== kept;
+}
+/**
+ * The JSON object a JWS segment holds, or undefined when it holds none, or
+ * one that names a member twice: readers differ on which of the two counts.
+ */
 function segmentJson(segment: string): Json | undefined {
   const bytes = segmentBytes(segment);
   if (bytes === undefined) return undefined;
   try {
-    const value: unknown = JSON.parse(utf8.decode(bytes));
-    return isObject(value) ? value : undefined;
+    const text = utf8.decode(bytes);
+    const value: unknown = JSON.parse(text);
+    return isObject(value) && !repeatsMember(text, value) ? value : undefined;
   } catch (error) {
     // Not UTF-8, or not JSON.
     if (error instanceof TypeError || error instanceof SyntaxError)
@@ -240,9 +266,13 @@ function assertionOf(headers: GatewayHeaders): string | undefined {
   const bearer = /^Bearer +([^ ]+) *$/iu.exec(
     headerOf(headers, 'authorization') ?? '',
   )?.[1];
-  // Any other bearer is the application's own, and its own to check.
-  return bearer !== undefined &&
-    segmentJson(bearer.split('.', 1)[0] ?? '')?.typ === JWS_TYPE
+  if (bearer === undefined) return undefined;
+  // Any other bearer is the application's own, and its own to check. Only a
+  // header short enough for an assertion is decoded to tell.
+  const dot = bearer.indexOf('.');
+  return dot > 0 &&
+    dot <= TOKEN_LIMIT &&
+    segmentJson(bearer.slice(0, dot))?.typ === JWS_TYPE
     ? bearer
     : undefined;
 }
@@ -315,6 +345,7 @@ function publishedKeys(source: KeySource): FindKey {
   let freshUntil = -Infinity;
   let readAt = -Infinity;
   let reading: Promise<void> | undefined;
+  let failed: { readonly at: number; readonly cause: unknown } | undefined;
 
   const load = async () => {
     readAt = source.now();
@@ -336,7 +367,7 @@ function publishedKeys(source: KeySource): FindKey {
       if (!isObject(set) || !Array.isArray(set.keys))
         refuse('keys_unavailable', 'The gateway’s key set has no keys.');
       keys = await usableKeys(set.keys);
-      const maxAge = /(?:^|[\s,])max-age=(\d+)/iu.exec(
+      const maxAge = /(?:^|[\s,])max-age=(\d+)(?=$|[\s,])/iu.exec(
         response.headers.get('cache-control') ?? '',
       )?.[1];
       const ttl =
@@ -347,7 +378,10 @@ function publishedKeys(source: KeySource): FindKey {
               MAX_KEYS_TTL_SECONDS,
             );
       freshUntil = readAt + ttl * 1000;
+      failed = undefined;
     } catch (cause) {
+      // From its end: a slow failure would otherwise have each call wait again.
+      failed = { at: source.now(), cause };
       if (cause instanceof GatewayVerificationError) throw cause;
       refuse('keys_unavailable', 'The gateway’s keys could not be read.', {
         cause,
@@ -361,7 +395,20 @@ function publishedKeys(source: KeySource): FindKey {
 
   return async (kid) => {
     const now = source.now();
-    if (now >= freshUntil) await refresh();
+    if (now >= freshUntil) {
+      // `abs`, so that a clock set back does not hold every call until then.
+      if (
+        reading === undefined &&
+        failed !== undefined &&
+        Math.abs(now - failed.at) < KEYS_RETRY_MS
+      )
+        refuse(
+          'keys_unavailable',
+          'The gateway’s keys could not be read a moment ago.',
+          { cause: failed.cause },
+        );
+      await refresh();
+    }
     // A caller names the key ID, so an unknown one reads the keys again only
     // so often; a read already under way may be the one that brings it.
     else if (
@@ -561,15 +608,21 @@ function membersOf(baggage: string | null): Member[] {
     if (at === -1) return [];
     return {
       text,
-      name: decoded(text.slice(0, at).replaceAll('+', ' '))
-        .replace(/^[\s\p{C}]+/u, '')
-        .trimEnd()
-        .toLowerCase(),
+      name: trimmed(
+        decoded(text.slice(0, at).replaceAll('+', ' ')),
+      ).toLowerCase(),
       value: decoded((text.slice(at + 1).split(';', 1)[0] ?? '').trim()),
     };
   });
 }
 const isReserved = (name: string) => name.startsWith('ar.');
+/**
+ * `text` without the blanks and invisible characters around it. One match
+ * from the first other character to the last: a pattern that looks for the
+ * blanks at the end tries every run of them, in time a caller can stretch.
+ */
+const trimmed = (text: string) =>
+  /[^\s\p{C}](?:.*[^\s\p{C}])?/su.exec(text)?.[0] ?? '';
 
 /** Whether an HTTP header can carry `text`, which a JSON string need not. */
 const isHeaderText = (text: string) => /^[\t\x20-\x7e]*$/u.test(text);
@@ -739,7 +792,8 @@ function contextBaggage(call: GatewayCall): Baggage {
   return propagation.createBaggage(
     Object.fromEntries(
       membersOf(baggageOf(call)).map(({ text, value }) => {
-        const properties = text.indexOf(';');
+        const at = text.indexOf('=');
+        const properties = text.indexOf(';', at);
         const entry: BaggageEntry = {
           value,
           ...(properties === -1
@@ -750,7 +804,7 @@ function contextBaggage(call: GatewayCall): Baggage {
                 ),
               }),
         };
-        return [decoded(text.slice(0, text.indexOf('=')).trim()), entry];
+        return [decoded(text.slice(0, at).trim()), entry];
       }),
     ),
   );

@@ -14,6 +14,7 @@ import {
   CONFIG,
   NOW,
   TOKEN,
+  claimsJson,
   propagationCase,
   signingKey,
   verifier,
@@ -76,9 +77,97 @@ describe('verifying an assertion', () => {
       },
     ] satisfies GatewayHeaders[])
       expect(await gateway.verify(headers)).toBeUndefined();
+    const none = Buffer.from('{"alg":"none","typ":"gw+jwt"}');
+    for (const [code, token] of [
+      ['signature', TOKEN.slice(0, -4)],
+      ['alg', `${none.toString('base64url')}.${payload}.`],
+    ] as const)
+      await expect(
+        gateway.verify({ authorization: `Bearer ${token}` }),
+        code,
+      ).rejects.toEqual(refusal(code));
+  });
+
+  // Fails if someone decodes a bearer before its size is known, or one that
+  // is no JWS: the application's own token may be long, and a caller can send
+  // one that is only there to be decoded.
+  it('looks into no bearer but one that could be an assertion', async () => {
+    const encoded = (value: object) =>
+      Buffer.from(JSON.stringify(value)).toString('base64url');
+    const typ = 'gw+jwt';
+    const padding = 'x'.repeat(200 * 1024);
+    const [head = '', , signature = ''] = TOKEN.split('.');
+    const verify = (token: string) =>
+      verifier().verify({ authorization: `Bearer ${token}` });
+    expect(await verify(encoded({ typ, padding }))).toBeUndefined();
+    // Not even all of it but its last character.
+    expect(await verify(`${encoded({ typ, padding })}x`)).toBeUndefined();
+    expect(await verify(`.${head}.${signature}`)).toBeUndefined();
+    expect(
+      await verify(`${encoded({ typ, padding })}.${head}.${signature}`),
+    ).toBeUndefined();
+    // One that says what it is stays an assertion, however long.
     await expect(
-      gateway.verify({ authorization: `Bearer ${TOKEN.slice(0, -4)}` }),
-    ).rejects.toEqual(refusal('signature'));
+      verify(`${head}.${encoded({ padding })}.${signature}`),
+    ).rejects.toEqual(refusal('malformed'));
+  });
+
+  // Fails if someone lets JSON.parse choose between two members of one name:
+  // it takes the last, and another reader of the same assertion the first.
+  it('refuses an assertion that names a member twice', async () => {
+    const key = await signingKey('example');
+    const gateway = verifier({ jwks: { keys: [key.jwk] } });
+    const header = '{"alg":"ES256","typ":"gw+jwt","kid":"example"}';
+    const good = claimsJson();
+    const beside = (member: string) => `{${member},${good.slice(1)}`;
+    for (const [head, payload] of [
+      [`{"alg":"none",${header.slice(1)}`, good],
+      [`{"typ":"at+jwt",${header.slice(1)}`, good],
+      [header, beside('"sub":"other-subject"')],
+      [header, beside('"\\u0073ub" : "other-subject"')],
+      [header, beside('"extra":{"a":1,"a":2}')],
+      [header, beside('"extra":[{"b":{"a":1,"a":1}}]')],
+      [header, beside('"__proto__":1,"__proto__":2')],
+    ] as const)
+      await expect(
+        gateway.verify({
+          [assertionHeader]: await key.signJson(head, payload),
+        }),
+        `${head} ${payload}`,
+      ).rejects.toEqual(refusal('malformed'));
+
+    // One name in two objects, or inside a value, is no repetition.
+    const apart = beside(
+      String.raw`"a":{"sub":[{"a":1},{"a":2}]},"b":"\\\":1,","__proto__":{}`,
+    );
+    const token = await key.signJson(header, apart);
+    expect(await gateway.verify({ [assertionHeader]: token })).toStrictEqual(
+      claims,
+    );
+  });
+
+  // Fails if someone reads a bearer's type from a header that gives two: only
+  // a header that plainly says so makes it an assertion.
+  it('takes no bearer that names its type twice for an assertion', async () => {
+    const key = await signingKey('example');
+    const gateway = verifier({ jwks: { keys: [key.jwk] } });
+    const verify = async (head: string, payload = claimsJson()) =>
+      gateway.verify({
+        authorization: `Bearer ${await key.signJson(head, payload)}`,
+      });
+    const rest = '"alg":"ES256","kid":"example"';
+    expect(
+      await verify(`{"typ":"at+jwt","typ":"gw+jwt",${rest}}`),
+    ).toBeUndefined();
+    expect(
+      await verify(`{"typ":"gw+jwt","typ":"at+jwt",${rest}}`),
+    ).toBeUndefined();
+    await expect(
+      verify(
+        `{"typ":"gw+jwt",${rest}}`,
+        `{"sub":"other-subject",${claimsJson().slice(1)}`,
+      ),
+    ).rejects.toEqual(refusal('malformed'));
   });
 
   // Fails if someone falls back to `Authorization` when the assertion's own
@@ -202,8 +291,8 @@ describe('the gateway’s published keys', () => {
   /** Good for an hour, so only the keys' own time decides. */
   const lasting = { exp: NOW / 1000 + 3600 };
 
-  // Fails if someone reads the keys from an address in the token, follows a
-  // redirect away from the gateway, or reads them again for every call.
+  // Fails if someone follows a redirect away from the gateway, or reads the
+  // keys again for every call.
   it('are read once, from the configured gateway', async () => {
     const gateway = published([...GATEWAY_CALL.jwks.keys]);
     await Promise.all([gateway.verify(TOKEN), gateway.verify(TOKEN)]);
@@ -215,6 +304,36 @@ describe('the gateway’s published keys', () => {
     });
   });
 
+  // Fails if someone takes a key, or where to read one, from the assertion it
+  // is to check: anyone could then sign their own.
+  it('are never the ones a token names', async () => {
+    const key = await signingKey('example');
+    const attacker = await signingKey('attacker');
+    const gateway = published([key.jwk]);
+    const elsewhere = {
+      jku: 'https://evil.example.test/jwks.json',
+      x5u: 'https://evil.example.test/cert.pem',
+      x5c: ['AAAA'],
+      jwk: attacker.jwk,
+    };
+    expect(await gateway.verify(await key.sign({}, elsewhere))).toStrictEqual(
+      claims,
+    );
+    for (const [code, kid] of [
+      ['kid', 'attacker'],
+      ['signature', 'example'],
+    ] as const) {
+      // Past the cooldown, so an unknown key is looked for.
+      gateway.seconds += 10;
+      const forged = await attacker.sign({}, { ...elsewhere, kid });
+      await expect(gateway.verify(forged), code).rejects.toEqual(refusal(code));
+    }
+    expect(gateway.requests.map(({ url }) => url)).toStrictEqual([
+      `${CONFIG.issuer}${jwksPath}`,
+      `${CONFIG.issuer}${jwksPath}`,
+    ]);
+  });
+
   // Fails if someone keeps the keys past what the gateway says, for less
   // than ten seconds, or for more than five minutes: a withdrawn key would
   // go on being taken, or the gateway be asked on every call.
@@ -223,6 +342,7 @@ describe('the gateway’s published keys', () => {
     [{ 'cache-control': 'public, max-age=120' }, 120],
     [{ 'cache-control': 'max-age=0' }, 10],
     [{ 'cache-control': 'max-age=86400' }, 300],
+    [{ 'cache-control': 'max-age=120abc' }, 60],
   ])('are kept as long as %j says: %i seconds', async (headers, seconds) => {
     const key = await signingKey('example');
     const gateway = published([key.jwk], headers);
@@ -287,6 +407,56 @@ describe('the gateway’s published keys', () => {
     );
   });
 
+  // Fails if someone asks a gateway that is down again for every call, or
+  // goes on refusing calls once it is back.
+  it('are asked for once a second while they cannot be read', async () => {
+    const key = await signingKey('example');
+    const gateway = published([key.jwk]);
+    const token = await key.sign(lasting);
+    const good = gateway.answer;
+    const unread = async (times: number) => {
+      for (let call = 0; call < times; call += 1)
+        await expect(gateway.verify(token)).rejects.toEqual(
+          refusal('keys_unavailable'),
+        );
+    };
+    // With no keys yet, then with keys whose time is up. A slow failure
+    // counts from its end, or each call would wait for the next.
+    for (const requests of [2, 4]) {
+      gateway.answer = () => {
+        gateway.seconds += 5;
+        return new Response(null, { status: 503 });
+      };
+      await unread(5);
+      gateway.seconds += 0.75;
+      await unread(1);
+      expect(gateway.requests).toHaveLength(requests - 1);
+
+      gateway.seconds += 0.25;
+      gateway.answer = good;
+      await Promise.all([gateway.verify(token), gateway.verify(token)]);
+      await gateway.verify(token);
+      expect(gateway.requests).toHaveLength(requests);
+      gateway.seconds += 60;
+    }
+  });
+
+  // Fails if someone counts the wait after a failed read by the clock alone:
+  // one set back an hour would have every call refused for that hour.
+  it('are asked for again when the clock is set back', async () => {
+    const key = await signingKey('example');
+    const gateway = published([key.jwk]);
+    const token = await key.sign({ ...lasting, iat: 0 });
+    const good = gateway.answer;
+    gateway.answer = () => new Response(null, { status: 503 });
+    await expect(gateway.verify(token)).rejects.toEqual(
+      refusal('keys_unavailable'),
+    );
+    gateway.answer = good;
+    gateway.seconds -= 3600;
+    await expect(gateway.verify(token)).resolves.toBeDefined();
+  });
+
   // Fails if someone takes an answer that is no key set, or reads one
   // without a limit.
   it('are refused when the answer is not a key set', async () => {
@@ -305,6 +475,7 @@ describe('the gateway’s published keys', () => {
       await expect(gateway.verify(TOKEN)).rejects.toEqual(
         refusal('keys_unavailable'),
       );
+      gateway.seconds += 1;
     }
     // Nothing was kept, so the first good answer is enough.
     gateway.answer = () => Response.json({ keys });
@@ -364,14 +535,23 @@ describe('reading a call', () => {
   it.each(GATEWAY_CALL.propagationCases)(
     'gives what the contract says for $name',
     async (vector) => {
+      let refused: unknown;
       const verified = await verifier()
         .verify(vector.headers)
         .catch((error: unknown) => {
-          // Only another workspace's assertion is refused: with a good one in
-          // `Authorization` too, it stays refused.
-          expect(error).toEqual(refusal('iss'));
+          refused = error;
           return undefined;
         });
+      // Another workspace's assertion is refused, not passed over, and stays
+      // refused with a good one in `Authorization` too.
+      expect(refused).toEqual(
+        [
+          'assertion_of_another_workspace',
+          'rejected_assertion_does_not_fall_back_to_authorization',
+        ].includes(vector.name)
+          ? refusal('iss')
+          : undefined,
+      );
       const call = read(vector.headers, vector.meta, verified);
       const { proven, mismatch, caller, traceparent, tracestate } = call;
       expect({
@@ -400,6 +580,8 @@ describe('reading a call', () => {
       '%20%09ar.agent',
       '%00ar.agent',
       'ar.agent ',
+      'ar.agent%00',
+      'ar.agent%20%E2%80%8B',
       'ar.unknown',
     ]) {
       const headers = {
@@ -414,6 +596,15 @@ describe('reading a call', () => {
         key !== 'ar.unknown',
       );
     }
+  });
+
+  // Fails if someone trims a key with a pattern that tries each blank as the
+  // start of the end: 128 KiB of them would then stop the server for seconds.
+  it('reads a key full of blanks at once', () => {
+    const baggage = `a${' '.repeat(128 * 1024)}b=1`;
+    const started = performance.now();
+    expect(read({}, { traceparent: PARENT, baggage }).baggage).toBeNull();
+    expect(performance.now() - started).toBeLessThan(1000);
   });
 
   // Fails if someone checks only one place an entry is repeated, or its first

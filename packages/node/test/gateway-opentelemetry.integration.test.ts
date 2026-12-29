@@ -178,12 +178,16 @@ describe('a call, beside an OpenTelemetry SDK', () => {
     });
   });
 
-  // Fails if someone drops an entry's properties or decodes it twice.
+  // Fails if someone drops an entry's properties, decodes it twice, or takes
+  // the value of a key with a stray `;` for a property.
   it('gives the application the agent’s own baggage', () => {
-    run(read({ baggage: 'tenant%20id=blue%2520sky;ttl=1' }), () => {
-      const entry = propagation.getActiveBaggage()?.getEntry('tenant id');
+    const baggage = 'tenant%20id=blue%2520sky;ttl=1,foo;bar=baz';
+    run(read({ baggage }), () => {
+      const active = propagation.getActiveBaggage();
+      const entry = active?.getEntry('tenant id');
       expect(entry?.value).toBe('blue%20sky');
       expect(entry?.metadata?.toString()).toBe('ttl=1');
+      expect(active?.getEntry('foo;bar')).toStrictEqual({ value: 'baz' });
     });
   });
 });

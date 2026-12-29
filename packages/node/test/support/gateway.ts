@@ -28,8 +28,15 @@ export function propagationCase(name: string) {
   return found;
 }
 
-const segment = (value: unknown) =>
-  Buffer.from(JSON.stringify(value)).toString('base64url');
+const segment = (json: string) => Buffer.from(json).toString('base64url');
+/** The contract's valid claims with `changed`, as JSON. */
+export const claimsJson = (changed: object = {}) =>
+  JSON.stringify({
+    ...(JSON.parse(
+      Buffer.from(TOKEN.split('.')[1] ?? '', 'base64url').toString(),
+    ) as object),
+    ...changed,
+  });
 
 /** A key of the test's own, for assertions the contract has none of. */
 export async function signingKey(kid: string) {
@@ -42,14 +49,11 @@ export async function signingKey(kid: string) {
     'jwk',
     pair.publicKey,
   );
-  return {
+  const key = {
     jwk: { kid, kty, crv, x, y, use: 'sig', alg: 'ES256' },
-    /** The contract's valid claims with `changed`, signed under a header with `head`. */
-    async sign(changed: object = {}, head: object = {}) {
-      const claims: unknown = JSON.parse(
-        Buffer.from(TOKEN.split('.')[1] ?? '', 'base64url').toString(),
-      );
-      const input = `${segment({ alg: 'ES256', typ: 'gw+jwt', kid, ...head })}.${segment({ ...(claims as object), ...changed })}`;
+    /** Signs a header and claims given as JSON, for what no object can hold. */
+    async signJson(head: string, claims: string) {
+      const input = `${segment(head)}.${segment(claims)}`;
       const signature = await crypto.subtle.sign(
         { name: 'ECDSA', hash: 'SHA-256' },
         pair.privateKey,
@@ -57,5 +61,12 @@ export async function signingKey(kid: string) {
       );
       return `${input}.${Buffer.from(signature).toString('base64url')}`;
     },
+    /** The contract's valid claims with `changed`, signed under a header with `head`. */
+    sign: (changed: object = {}, head: object = {}) =>
+      key.signJson(
+        JSON.stringify({ alg: 'ES256', typ: 'gw+jwt', kid, ...head }),
+        claimsJson(changed),
+      ),
   };
+  return key;
 }

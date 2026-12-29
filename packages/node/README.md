@@ -246,6 +246,79 @@ with `{ socketAddress: true }` on a server nothing stands in front of. The
 client, its options and the webhook check are `agentrail-core`'s:
 [Actor Trust](https://github.com/agentrail-co/agentrail-js/tree/main/packages/core#actor-trust).
 
+## Agent Gateway
+
+When an [Agent Gateway](https://www.agentrail.co/docs/guides/agent-gateway)
+stands in front of this server and sends its **Gateway signature**,
+`agentrail-node/gateway` checks who each call is from and carries that on to
+your own services. It needs neither `init` nor an OpenTelemetry SDK, and works
+beside both.
+
+```ts
+import {
+  createGatewayVerifier,
+  current,
+  outboundHeaders,
+  read,
+  run,
+} from 'agentrail-node/gateway';
+
+const gateway = createGatewayVerifier({
+  issuer: 'https://acme.agents.agentrail.co', // your gateway address
+  audience: 'https://api.example.com', // this server's address, without its path
+});
+
+app.use(async (req, res, next) => {
+  let claims;
+  try {
+    claims = await gateway.verify(req.headers);
+  } catch {
+    return res.sendStatus(401);
+  }
+  run(read(req.headers, undefined, claims), next);
+});
+
+app.get('/orders', async (req, res) => {
+  const call = current();
+  if (!call?.proven) return res.sendStatus(401);
+  const stock = await fetch('https://inventory.example.com/stock', {
+    headers: outboundHeaders(),
+  });
+  res.json(await ordersOf(call.caller.userId, await stock.json()));
+});
+```
+
+- `verify` gives the claims of the gateway's signed assertion, or `undefined`
+  when a call carries none. It throws a `GatewayVerificationError` when one
+  fails a check: its `code` says which, and `keys_unavailable` means that the
+  gateway's public keys could not be read. A bearer token of your own in
+  `Authorization` is left to you.
+- `read` gives the call. Decide what it may do only by a `caller` that is
+  `proven`: without verified claims, `caller` is what the call says of itself,
+  for logs. `mismatch` says that an unsigned `ar.*` entry sent beside the
+  assertion disagrees with it; the assertion wins.
+- `run` makes the call `current()` in all its handler awaits. With an
+  OpenTelemetry SDK, your spans continue its trace, and its baggage is yours.
+- `outboundHeaders` continues the call to a service of your own:
+  `traceparent`, `tracestate` and `baggage`, with who the caller is only when
+  that is proven. The assertion and `Authorization` never go out. Send them
+  only to your own services, since `baggage` names your customer. If your
+  OpenTelemetry instrumentation already puts `traceparent` and `baggage` on the
+  calls you make, leave these out: inside `run` it sends the same, and a call
+  with two `traceparent` headers has no parent.
+
+In an MCP server, give `read` the message's `_meta` too, which names each
+message's own step, and send `outboundMeta()` as the `_meta` of a call to
+another MCP server of yours:
+
+```ts
+server.registerTool('find_order', { inputSchema }, async (args, ctx) => {
+  const headers = ctx.http?.req?.headers ?? {};
+  const claims = await gateway.verify(headers);
+  return run(read(headers, ctx.mcpReq._meta, claims), () => findOrder(args));
+});
+```
+
 ## Documentation
 
 | Topic                                                                                                                 | Guide                                                                                   |
@@ -254,6 +327,7 @@ client, its options and the webhook check are `agentrail-core`'s:
 | Every option, running beside Sentry, Datadog or OpenTelemetry, delivery and errors, the MCP and Pino adapters in full | [Node SDK reference](https://www.agentrail.co/docs/guides/journeys-node-reference)      |
 | Keeping your own services' calls out                                                                                  | [Leave out your own servers](https://www.agentrail.co/docs/guides/journeys-own-servers) |
 | What is sent, and what never is                                                                                       | [What Agentrail records](https://www.agentrail.co/docs/guides/journeys-data)            |
+| What the gateway sends your server                                                                                    | [Agent Gateway](https://www.agentrail.co/docs/guides/agent-gateway)                     |
 | Workflow attempts and plugin calls                                                                                    | [Plugin workflow tracking](https://www.agentrail.co/docs/guides/plugin-performance)     |
 
 Before 1.0, a minor version (0.1 to 0.2) may change what the package offers.

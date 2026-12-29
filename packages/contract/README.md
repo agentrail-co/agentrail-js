@@ -23,6 +23,10 @@ reads a marker:
   a server SDK sends for it.
 - `webBotAuth`: the hosts whose signed agents the collector recognizes, and
   which of their key directories an SDK may read without being asked to.
+- `gatewayCall`: the call an Agent Gateway sends a server: the names of its
+  signed assertion, claims and trace context, a valid assertion by a synthetic
+  key, one that fails each check a server makes, and calls with what a server
+  reads of each and passes on.
 - Actor Trust's additions: an event's `selfTestToken` and `cli.machineId`,
   and a browser call's `trust` (`baseToken`, `cadence`, `selfTestToken`).
 
@@ -34,10 +38,11 @@ These packages' tests check what they build against this contract snapshot
 It is the contract of the collector Agentrail hosts, written by that
 collector's own tests. The open-source collector's is
 [`apps/api/sdk-contract.json`](https://github.com/agentrail-co/agentrail/blob/main/apps/api/sdk-contract.json),
-the same file without Actor Trust's additions, so do not copy that one here.
+the same file without `gatewayCall` and Actor Trust's additions, so do not copy
+that one here.
 This one is copied byte for byte and never edited here.
 
-Current snapshot SHA-256: `e2d8a086a7c54df63e8978bdbffa7bd79d80cae9d6c9d9cc6275ca7bc5b92468`.
+Current snapshot SHA-256: `d8868f5d3a0c2a8b7a560cbf0faea8243cec8e0f6a63cdbd16480accf246f8e1`.
 
 To take a newer one: copy the hosted collector's `sdk-contract.json` over this
 file, update the SHA-256 above, and run `pnpm test`. A test that fails then

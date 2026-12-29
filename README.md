@@ -24,6 +24,10 @@ happens. If agents run a CLI of yours, add the CLI SDK to it, so its
 calls to your API join the agent's journey. Servers in other languages: [Go](https://github.com/agentrail-co/agentrail-go)
 and [Python](https://github.com/agentrail-co/agentrail-python), with the same features.
 
+Behind an [Agent Gateway](https://www.agentrail.co/docs/guides/agent-gateway),
+a Node server checks who each call is from with
+[`agentrail-node/gateway`](packages/node#agent-gateway).
+
 Each package needs Node 22 or later to install. Your credentials come from
 **Journeys → Set up** in Agentrail.
 

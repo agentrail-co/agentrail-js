@@ -48,6 +48,25 @@ export default tseslint.config(
     },
   },
   {
+    // `agentrail-node/gateway` works without `init`, so it loads neither
+    // OpenTelemetry's SDK nor the modules here that do.
+    files: ['packages/node/src/gateway.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            {
+              regex: '^(?!(?:node:async_hooks|@opentelemetry/api)$)',
+              message:
+                'The gateway entry point loads only OpenTelemetry’s API and node:async_hooks.',
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
     files: ['**/*.mjs'],
     ...tseslint.configs.disableTypeChecked,
   },

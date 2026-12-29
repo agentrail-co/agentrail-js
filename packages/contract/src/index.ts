@@ -19,6 +19,67 @@ interface Contract {
   readonly traceHandoff: TraceHandoffContract;
   readonly otlp: OtlpContract;
   readonly cliHeader: CliHeaderContract;
+  readonly gatewayCall: GatewayCallContract;
+}
+
+/** What a server reads of an assertion's claims, in `agentrail-node/gateway`'s names. */
+export interface GatewayCallCaller {
+  readonly subject: string;
+  readonly userId: string;
+  readonly agentId: string;
+  readonly agentIdentityId: string;
+  readonly agentGrade: string;
+  readonly verificationMethod: string;
+  readonly grantId: string;
+  readonly sessionHash: string;
+  readonly scopes: readonly string[];
+}
+
+export interface GatewayCallContract {
+  readonly notes: readonly string[];
+  readonly wire: {
+    readonly jwksPath: string;
+    readonly assertionHeader: string;
+    readonly jwsType: string;
+    readonly algorithm: string;
+    readonly baggageKeys: readonly string[];
+    readonly metaKeys: readonly string[];
+    readonly claims: readonly string[];
+  };
+  readonly jwks: {
+    readonly keys: readonly Readonly<Record<string, string>>[];
+  };
+  readonly nowUnixSeconds: number;
+  readonly expectedIssuer: string;
+  readonly expectedAudience: string;
+  readonly validToken: {
+    readonly token: string;
+    readonly expectedClaims: GatewayCallCaller & {
+      readonly jti: string;
+      readonly issuedAt: number;
+      readonly expiresAt: number;
+    };
+  };
+  /** Each differs from the valid token in the one thing `fault` names. */
+  readonly invalidTokens: readonly {
+    readonly name: string;
+    readonly fault: string;
+    readonly token: string;
+  }[];
+  readonly propagationCases: readonly {
+    readonly name: string;
+    readonly headers: Readonly<Record<string, string>>;
+    readonly meta: Readonly<Record<string, string>> | null;
+    readonly read: {
+      readonly proven: boolean;
+      readonly mismatch: boolean;
+      readonly caller: Partial<GatewayCallCaller> | null;
+      readonly traceparent: string;
+      readonly tracestate: string | null;
+    };
+    readonly outboundHeaders: Readonly<Record<string, string>>;
+    readonly outboundMeta: Readonly<Record<string, string>>;
+  }[];
 }
 
 /** What a CLI's `x-agentrail-cli` header reads as, in `agentrail-core`'s names. */
@@ -286,6 +347,7 @@ const contract = JSON.parse(
 
 export const TRACE_HANDOFF = contract.traceHandoff;
 export const CLI_HEADER_CONTRACT = contract.cliHeader;
+export const GATEWAY_CALL = contract.gatewayCall;
 export const OTLP = contract.otlp;
 
 // Strict: a schema JSON Schema forbids is refused here, not read loosely.

@@ -145,6 +145,8 @@ export function copySpan(
     if (mcp.protocol !== undefined)
       attrs['agentrail.mcp.protocol.version'] = boundedText(mcp.protocol, 64);
   }
+  if (metadata.mcpSessionHash !== undefined)
+    attrs['agentrail.mcp.session.id_hash'] = metadata.mcpSessionHash;
   const facts = metadata.mark?.mcpFacts;
   if (facts !== undefined) Object.assign(attrs, mcpAttributes(facts));
   const parent = span.parentSpanContext;

@@ -70,7 +70,10 @@ export interface Mark extends Omit<MilestoneContext, 'performance'> {
 export class Runtime {
   readonly stateKey = createContextKey(`agentrail.state.${randomUUID()}`);
   readonly markKey = createContextKey(`agentrail.milestone.${randomUUID()}`);
-  readonly spans = new WeakMap<object, { state: State; mark?: Mark }>();
+  readonly spans = new WeakMap<
+    object,
+    { state: State; mark?: Mark; mcpSessionHash?: string }
+  >();
   readonly keyId: string;
   readonly resource;
   constructor(readonly options: ResolvedOptions) {

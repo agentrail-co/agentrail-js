@@ -42,7 +42,7 @@ the same file without `gatewayCall` and Actor Trust's additions, so do not copy
 that one here.
 This one is copied byte for byte and never edited here.
 
-Current snapshot SHA-256: `d8868f5d3a0c2a8b7a560cbf0faea8243cec8e0f6a63cdbd16480accf246f8e1`.
+Current snapshot SHA-256: `1a4c93fb3446660cc615dfdc5ab36a634085b340c5db487209c52281ddff5484`.
 
 To take a newer one: copy the hosted collector's `sdk-contract.json` over this
 file, update the SHA-256 above, and run `pnpm test`. A test that fails then

@@ -1,3 +1,4 @@
+import { IncomingMessage, ServerResponse } from 'node:http';
 import { createContextKey, SpanStatusCode, trace } from '@opentelemetry/api';
 import type { Context, Span } from '@opentelemetry/api';
 import type {
@@ -114,7 +115,13 @@ class IssuedSessions {
   }
 }
 function isAccepted(status: number): boolean {
-  return status >= 200 && status < 400;
+  return status >= 200 && status < 300;
+}
+function isNodeServerResponse(value: unknown): value is ServerResponse {
+  return value instanceof ServerResponse;
+}
+function singleHeader(value: unknown): string | undefined {
+  return typeof value === 'string' && value !== '' ? value : undefined;
 }
 
 function record(value: unknown): Message | undefined {
@@ -528,37 +535,121 @@ export function mcp(options: McpCaptureOptions) {
   }
 
   /**
-   * Correlates a Streamable HTTP `GET` or `DELETE` carrying a server-issued
-   * `Mcp-Session-Id` onto the active Agentrail span when the server accepts it.
+   * Finishes session correlation for a `GET` or `DELETE` request: hashes onto
+   * the active span on `2xx`, and forgets on `DELETE` when `2xx` or `404`.
    */
-  async function observeSessionRequest(
+  function finishSessionRequest(
+    method: 'GET' | 'DELETE',
+    status: number,
+    session: string | undefined,
+    activeSpan: Span | undefined,
+    issuedSessions: IssuedSessions,
+  ): void {
+    if (session === undefined) return;
+    if (isAccepted(status)) recordActiveSession(activeSpan, session);
+    if (method === 'DELETE' && (isAccepted(status) || status === 404))
+      issuedSessions.forget(session);
+  }
+
+  /**
+   * Correlates a Web Standard Streamable HTTP `GET` or `DELETE` carrying a
+   * server-issued `Mcp-Session-Id` onto the active Agentrail span.
+   */
+  async function observeWebSessionRequest<R>(
     method: 'GET' | 'DELETE',
     request: Request,
     issuedSessions: IssuedSessions,
-    run: () => Promise<Response>,
-  ): Promise<Response> {
+    run: () => R | Promise<R>,
+  ): Promise<R> {
     const requestSession = request.headers.get('mcp-session-id');
     const session = issuedSessions.has(requestSession)
       ? requestSession
       : undefined;
     const activeSpan = trace.getSpan(ours.active());
-    const response = await run();
-    if (session !== undefined && isAccepted(response.status)) {
-      recordActiveSession(activeSpan, session);
-      if (method === 'DELETE') issuedSessions.forget(session);
+    const result = await run();
+    if (result instanceof Response)
+      finishSessionRequest(
+        method,
+        result.status,
+        session,
+        activeSpan,
+        issuedSessions,
+      );
+    return result;
+  }
+
+  /** Runs `onSent` once when a Node `ServerResponse` has sent headers, before HTTP capture's `close` ends its span. */
+  function onNodeResponseSent(
+    response: ServerResponse,
+    run: () => unknown,
+    onSent: () => void,
+  ): unknown {
+    let done = false;
+    const complete = () => {
+      if (done || !response.headersSent) return;
+      done = true;
+      response.off('finish', complete);
+      response.off('close', complete);
+      onSent();
+    };
+    response.prependOnceListener('finish', complete);
+    response.prependOnceListener('close', complete);
+    let result: unknown;
+    try {
+      result = run();
+    } catch (error) {
+      complete();
+      response.off('finish', complete);
+      response.off('close', complete);
+      throw error;
     }
-    return response;
+    return Promise.resolve(result).finally(complete);
+  }
+
+  /**
+   * Correlates Node `(IncomingMessage, ServerResponse)` Streamable HTTP
+   * requests (such as `NodeStreamableHTTPServerTransport.handleRequest`).
+   */
+  function observeNodeTransportRequest(
+    request: IncomingMessage,
+    response: ServerResponse,
+    target: Transport,
+    issuedSessions: IssuedSessions,
+    run: () => unknown,
+  ): unknown {
+    const method = (request.method ?? '').toUpperCase();
+    if (method === 'GET' || method === 'DELETE') {
+      const requestSession = singleHeader(request.headers['mcp-session-id']);
+      const session = issuedSessions.has(requestSession)
+        ? requestSession
+        : undefined;
+      if (session === undefined) return run();
+      const activeSpan = trace.getSpan(ours.active());
+      return onNodeResponseSent(response, run, () => {
+        finishSessionRequest(
+          method,
+          response.statusCode,
+          session,
+          activeSpan,
+          issuedSessions,
+        );
+      });
+    }
+    if (method === 'POST')
+      return onNodeResponseSent(response, run, () => {
+        if (isAccepted(response.statusCode))
+          issuedSessions.remember(
+            singleHeader(response.getHeader('mcp-session-id')) ??
+              target.sessionId,
+          );
+      });
+    return run();
   }
 
   /** Wraps a transport you own; pass the result to `server.connect`. */
   function transport<T extends Transport>(inner: T): T {
     const pending = new Map<string, Call>();
     const issuedSessions = new IssuedSessions();
-    let seenSessionId =
-      typeof inner.sessionId === 'string' && inner.sessionId !== ''
-        ? inner.sessionId
-        : undefined;
-    if (seenSessionId !== undefined) issuedSessions.remember(seenSessionId);
     // One transport is one connection: its initialize names the client.
     const declared: Declared = {};
     let onmessage = inner.onmessage;
@@ -621,50 +712,8 @@ export function mcp(options: McpCaptureOptions) {
       for (const call of pending.values())
         finish(call, undefined, inner.sessionId);
       pending.clear();
-      if (seenSessionId !== undefined) issuedSessions.forget(seenSessionId);
       onclose?.();
     };
-    async function observeTransportRequest(
-      request: Request,
-      target: T,
-      run: () => unknown,
-    ): Promise<unknown> {
-      const method = request.method.toUpperCase();
-      if (method === 'GET' || method === 'DELETE') {
-        const requestSession = request.headers.get('mcp-session-id');
-        const session = issuedSessions.has(requestSession)
-          ? requestSession
-          : undefined;
-        const activeSpan = trace.getSpan(ours.active());
-        const result = await run();
-        if (
-          session !== undefined &&
-          result instanceof Response &&
-          isAccepted(result.status)
-        ) {
-          recordActiveSession(activeSpan, session);
-          if (method === 'DELETE') issuedSessions.forget(session);
-        }
-        return result;
-      }
-      const result = await run();
-      if (
-        method === 'POST' &&
-        result instanceof Response &&
-        isAccepted(result.status)
-      ) {
-        issuedSessions.remember(result.headers.get('mcp-session-id'));
-        if (
-          typeof target.sessionId === 'string' &&
-          target.sessionId !== '' &&
-          target.sessionId !== seenSessionId
-        ) {
-          seenSessionId = target.sessionId;
-          issuedSessions.remember(target.sessionId);
-        }
-      }
-      return result;
-    }
     // Everything else reaches the transport itself, so its own methods
     // (`handleRequest`) work through the wrapper too.
     return new Proxy(inner, {
@@ -676,15 +725,39 @@ export function mcp(options: McpCaptureOptions) {
         if (property === 'handleRequest' && typeof value === 'function') {
           const handleRequest = value as (...args: unknown[]) => unknown;
           return (...args: unknown[]) => {
-            const [first] = args;
-            if (!(first instanceof Request))
-              return Reflect.apply(handleRequest, target, args);
-            const method = first.method.toUpperCase();
-            if (method !== 'POST' && method !== 'GET' && method !== 'DELETE')
-              return Reflect.apply(handleRequest, target, args);
-            return observeTransportRequest(first, target, () =>
-              Reflect.apply(handleRequest, target, args),
-            );
+            const [first, second] = args;
+            const invoke = () => Reflect.apply(handleRequest, target, args);
+            if (first instanceof Request) {
+              const method = first.method.toUpperCase();
+              if (method === 'GET' || method === 'DELETE')
+                return observeWebSessionRequest(
+                  method,
+                  first,
+                  issuedSessions,
+                  invoke,
+                );
+              if (method === 'POST')
+                return Promise.resolve(invoke()).then((result) => {
+                  if (result instanceof Response && isAccepted(result.status))
+                    issuedSessions.remember(
+                      result.headers.get('mcp-session-id'),
+                    );
+                  return result;
+                });
+              return invoke();
+            }
+            if (
+              first instanceof IncomingMessage &&
+              isNodeServerResponse(second)
+            )
+              return observeNodeTransportRequest(
+                first,
+                second,
+                target,
+                issuedSessions,
+                invoke,
+              );
+            return invoke();
           };
         }
         return typeof value === 'function'
@@ -715,19 +788,8 @@ export function mcp(options: McpCaptureOptions) {
     issuedSessions: IssuedSessions,
   ): Response {
     // Only an id the server issued; one a request alone carried is not a session.
-    const accepted = isAccepted(response.status);
-    const responseSession = accepted
-      ? response.headers.get('mcp-session-id')
-      : null;
-    if (responseSession !== null && responseSession !== '')
-      issuedSessions.remember(responseSession);
-    const requestSession = request.headers.get('mcp-session-id');
-    const session =
-      responseSession !== null && responseSession !== ''
-        ? responseSession
-        : accepted && issuedSessions.has(requestSession)
-          ? requestSession
-          : null;
+    const session = response.headers.get('mcp-session-id');
+    if (isAccepted(response.status)) issuedSessions.remember(session);
     for (const call of calls) call.facts.httpStatus = response.status;
     const waiting = new Map<string, Call>();
     for (const call of calls) {
@@ -830,7 +892,7 @@ export function mcp(options: McpCaptureOptions) {
     ): Promise<Response> => {
       const method = request.method.toUpperCase();
       if (method === 'GET' || method === 'DELETE')
-        return observeSessionRequest(method, request, issuedSessions, () =>
+        return observeWebSessionRequest(method, request, issuedSessions, () =>
           inner.fetch(request, requestOptions),
         );
       if (method !== 'POST') return inner.fetch(request, requestOptions);

@@ -4,6 +4,7 @@ import {
   createServer,
   request as httpRequest,
   type IncomingMessage,
+  type ServerResponse,
 } from 'node:http';
 import {
   McpServer,
@@ -66,33 +67,38 @@ async function fetchRequestOf(incoming: IncomingMessage): Promise<Request> {
   );
 }
 
-async function serve(
-  handle: (request: Request) => Promise<Response>,
+async function writeFetchResponse(
+  response: Response,
+  incoming: IncomingMessage,
+  outgoing: ServerResponse,
+): Promise<void> {
+  const headers: Record<string, string> = {};
+  response.headers.forEach((value, key) => {
+    headers[key] = value;
+  });
+  outgoing.writeHead(response.status, headers);
+  if (response.body === null) {
+    outgoing.end();
+    return;
+  }
+  outgoing.flushHeaders();
+  const reader = response.body.getReader();
+  incoming.once('close', () => {
+    reader.cancel().catch(() => undefined);
+  });
+  for (;;) {
+    const chunk = await reader.read();
+    if (chunk.done) break;
+    outgoing.write(chunk.value);
+  }
+  outgoing.end();
+}
+
+async function serveNode(
+  handle: (req: IncomingMessage, res: ServerResponse) => Promise<void> | void,
 ): Promise<string> {
   const server = createServer((incoming, outgoing) => {
-    void (async () => {
-      const response = await handle(await fetchRequestOf(incoming));
-      const headers: Record<string, string> = {};
-      response.headers.forEach((value, key) => {
-        headers[key] = value;
-      });
-      outgoing.writeHead(response.status, headers);
-      if (response.body === null) {
-        outgoing.end();
-        return;
-      }
-      outgoing.flushHeaders();
-      const reader = response.body.getReader();
-      incoming.once('close', () => {
-        reader.cancel().catch(() => undefined);
-      });
-      for (;;) {
-        const chunk = await reader.read();
-        if (chunk.done) break;
-        outgoing.write(chunk.value);
-      }
-      outgoing.end();
-    })().catch((error: unknown) => {
+    void Promise.resolve(handle(incoming, outgoing)).catch((error: unknown) => {
       outgoing.destroy(error instanceof Error ? error : undefined);
     });
   });
@@ -103,6 +109,15 @@ async function serve(
   if (address === null || typeof address === 'string')
     throw new Error('No test server port.');
   return `http://127.0.0.1:${address.port}`;
+}
+
+function serve(
+  handle: (request: Request) => Promise<Response>,
+): Promise<string> {
+  return serveNode(async (incoming, outgoing) => {
+    const response = await handle(await fetchRequestOf(incoming));
+    await writeFetchResponse(response, incoming, outgoing);
+  });
 }
 
 interface HttpResult {
@@ -116,7 +131,7 @@ function send(
   url: string,
   initRequest: {
     readonly method: string;
-    readonly headers?: Record<string, string>;
+    readonly headers?: Record<string, string | string[]>;
     readonly body?: string;
   },
 ): Promise<HttpResult> {
@@ -144,16 +159,35 @@ function send(
   });
 }
 
-function initializeBody(): string {
-  return JSON.stringify({
-    jsonrpc: '2.0',
-    id: 1,
-    method: 'initialize',
-    params: {
-      protocolVersion: '2025-11-25',
-      capabilities: {},
-      clientInfo: { name: 'synthetic-client', version: '1.0.0' },
+const INIT_BODY = JSON.stringify({
+  jsonrpc: '2.0',
+  id: 1,
+  method: 'initialize',
+  params: {
+    protocolVersion: '2025-11-25',
+    capabilities: {},
+    clientInfo: { name: 'synthetic-client', version: '1.0.0' },
+  },
+});
+
+const INIT_RESULT = {
+  jsonrpc: '2.0',
+  id: 1,
+  result: {
+    protocolVersion: '2025-11-25',
+    capabilities: {},
+    serverInfo: { name: 'synthetic-server', version: '1' },
+  },
+};
+
+function postInit(origin: string): Promise<HttpResult> {
+  return send(`${origin}/mcp`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      accept: 'application/json, text/event-stream',
     },
+    body: INIT_BODY,
   });
 }
 
@@ -165,10 +199,60 @@ function serverSpans(spans: readonly WireSpan[], method: string): WireSpan[] {
   );
 }
 
+function sessionHashOf(span: WireSpan | undefined) {
+  return attributesOf(span?.attributes)[A.sessionHash];
+}
+
+function statusOf(span: WireSpan | undefined) {
+  return Number(attributesOf(span?.attributes)['http.response.status_code']);
+}
+
+function exportedSince(beforePackets: number): string {
+  return Buffer.concat(
+    sink.packets.slice(beforePackets).map((packet) => packet.bytes),
+  ).toString('utf8');
+}
+
+/** Opens a live SSE GET stream and waits for `200`, a named event chunk, and stream end. */
+function openSse(origin: string, sessionId: string, expectedChunk: string) {
+  const ready = Promise.withResolvers<number>();
+  const chunk = Promise.withResolvers<string>();
+  const done = Promise.withResolvers<undefined>();
+  let body = '';
+  const req = httpRequest(
+    `${origin}/mcp`,
+    {
+      method: 'GET',
+      headers: {
+        accept: 'text/event-stream',
+        'mcp-session-id': sessionId,
+      },
+    },
+    (response) => {
+      ready.resolve(response.statusCode ?? 0);
+      response.setEncoding('utf8');
+      response.on('data', (piece: string) => {
+        body += piece;
+        if (body.includes(expectedChunk)) chunk.resolve(body);
+      });
+      response.on('end', () => {
+        done.resolve(undefined);
+      });
+    },
+  );
+  req.on('error', (error) => {
+    ready.reject(error);
+    chunk.reject(error);
+    done.reject(error);
+  });
+  req.end();
+  return { ready: ready.promise, chunk: chunk.promise, done: done.promise };
+}
+
 describe('MCP session hash on GET and DELETE (handler wrapper)', () => {
-  // This test fails if someone stops tracking server-issued mcp-session-id values
-  // on POST, skips GET or DELETE in handler.fetch, drops agentrail.mcp.session.id_hash
-  // in copySpan, or hashes GET/DELETE differently from POST.
+  // This test fails if someone skips recording agentrail.mcp.session.id_hash
+  // on GET or DELETE in handler.fetch, drops metadata.mcpSessionHash in
+  // copySpan, or hashes GET/DELETE differently from POST.
   it('records the exact same session hash on GET and DELETE active spans as on POST initialize', async () => {
     const sessionId = `synthetic-session-${randomUUID()}`;
     const inner: Pick<McpHttpHandler, 'fetch'> = {
@@ -176,18 +260,10 @@ describe('MCP session hash on GET and DELETE (handler wrapper)', () => {
         const method = request.method.toUpperCase();
         if (method === 'POST')
           return Promise.resolve(
-            Response.json(
-              {
-                jsonrpc: '2.0',
-                id: 1,
-                result: {
-                  protocolVersion: '2025-11-25',
-                  capabilities: {},
-                  serverInfo: { name: 'synthetic-server', version: '1' },
-                },
-              },
-              { status: 200, headers: { 'mcp-session-id': sessionId } },
-            ),
+            Response.json(INIT_RESULT, {
+              status: 200,
+              headers: { 'mcp-session-id': sessionId },
+            }),
           );
         if (method === 'GET')
           return Promise.resolve(
@@ -218,64 +294,66 @@ describe('MCP session hash on GET and DELETE (handler wrapper)', () => {
     const beforeSpans = sink.spans().length;
     const beforePackets = sink.packets.length;
 
-    const post = await send(`${origin}/mcp`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        accept: 'application/json, text/event-stream',
-      },
-      body: initializeBody(),
-    });
+    const post = await postInit(origin);
     expect(post.status).toBe(200);
     expect(post.headers['mcp-session-id']).toBe(sessionId);
 
     const get = await send(`${origin}/mcp`, {
       method: 'GET',
-      headers: {
-        accept: 'text/event-stream',
-        'mcp-session-id': sessionId,
-      },
+      headers: { accept: 'text/event-stream', 'mcp-session-id': sessionId },
     });
     expect(get.status).toBe(200);
     expect(get.body).toContain(': keepalive');
 
-    const del = await send(`${origin}/mcp`, {
-      method: 'DELETE',
-      headers: { 'mcp-session-id': sessionId },
-    });
-    expect(del.status).toBe(200);
+    expect(
+      (
+        await send(`${origin}/mcp`, {
+          method: 'DELETE',
+          headers: { 'mcp-session-id': sessionId },
+        })
+      ).status,
+    ).toBe(200);
 
     await sdk.flush();
     const recorded = sink.spans().slice(beforeSpans);
     const expected = hashOf(sessionId);
 
-    const initSpan = recorded.find((span) => span.name === 'mcp.initialize');
-    const [getSpan] = serverSpans(recorded, 'GET');
-    const [deleteSpan] = serverSpans(recorded, 'DELETE');
-
-    expect(attributesOf(initSpan?.attributes)[A.sessionHash]).toBe(expected);
-    expect(attributesOf(getSpan?.attributes)[A.sessionHash]).toBe(expected);
-    expect(attributesOf(deleteSpan?.attributes)[A.sessionHash]).toBe(expected);
-
-    const exported = Buffer.concat(
-      sink.packets.slice(beforePackets).map((packet) => packet.bytes),
-    ).toString('utf8');
-    expect(exported).not.toContain(sessionId);
+    expect(
+      sessionHashOf(recorded.find((span) => span.name === 'mcp.initialize')),
+    ).toBe(expected);
+    expect(sessionHashOf(serverSpans(recorded, 'GET')[0])).toBe(expected);
+    expect(sessionHashOf(serverSpans(recorded, 'DELETE')[0])).toBe(expected);
+    expect(exportedSince(beforePackets)).not.toContain(sessionId);
   });
 
-  // This test fails if someone trusts a client-supplied mcp-session-id header on
-  // GET or DELETE without checking that this server issued it on an accepted POST.
-  it('records no session hash on GET or DELETE with an unissued or forged mcp-session-id', async () => {
-    const rejectedSession = `synthetic-rejected-${randomUUID()}`;
+  // This test fails if someone drops mcp-session-id hashing on a refused 500
+  // POST response, adds a session from a non-2xx POST (parsed or unparsed)
+  // into issuedSessions, or trusts an unissued/forged header on GET or DELETE.
+  it('keeps hashing mcp-session-id on a 500 POST while rejecting unissued or non-2xx sessions on GET and DELETE', async () => {
+    const errorPostSession = `synthetic-500-post-${randomUUID()}`;
+    const rejectedPostSession = `synthetic-400-post-${randomUUID()}`;
+    const unparsedErrorSession = `synthetic-unparsed-500-${randomUUID()}`;
     const forgedSession = `synthetic-forged-${randomUUID()}`;
+    const postResponses = [
+      new Response('Internal Error', {
+        status: 500,
+        headers: { 'mcp-session-id': errorPostSession },
+      }),
+      new Response('Bad Request', {
+        status: 400,
+        headers: { 'mcp-session-id': rejectedPostSession },
+      }),
+      new Response('Internal Error', {
+        status: 500,
+        headers: { 'mcp-session-id': unparsedErrorSession },
+      }),
+    ];
+    let postIndex = 0;
     const inner: Pick<McpHttpHandler, 'fetch'> = {
       fetch: (request) => {
         if (request.method.toUpperCase() === 'POST')
           return Promise.resolve(
-            new Response('Bad Request', {
-              status: 400,
-              headers: { 'mcp-session-id': rejectedSession },
-            }),
+            postResponses[postIndex++] ?? new Response(null, { status: 500 }),
           );
         // Permissively return 200 so only the SDK's issued-session check suppresses the hash.
         return Promise.resolve(new Response(null, { status: 200 }));
@@ -287,164 +365,150 @@ describe('MCP session hash on GET and DELETE (handler wrapper)', () => {
     const beforeSpans = sink.spans().length;
     const beforePackets = sink.packets.length;
 
-    const failedPost = await send(`${origin}/mcp`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        accept: 'application/json, text/event-stream',
-      },
-      body: initializeBody(),
-    });
-    expect(failedPost.status).toBe(400);
-
-    const getForged = await send(`${origin}/mcp`, {
-      method: 'GET',
-      headers: { 'mcp-session-id': forgedSession },
-    });
-    expect(getForged.status).toBe(200);
-
-    const deleteForged = await send(`${origin}/mcp`, {
-      method: 'DELETE',
-      headers: { 'mcp-session-id': forgedSession },
-    });
-    expect(deleteForged.status).toBe(200);
-
-    const getRejected = await send(`${origin}/mcp`, {
-      method: 'GET',
-      headers: { 'mcp-session-id': rejectedSession },
-    });
-    expect(getRejected.status).toBe(200);
-
-    await sdk.flush();
-    const recorded = sink.spans().slice(beforeSpans);
-    const gets = serverSpans(recorded, 'GET');
-    const deletes = serverSpans(recorded, 'DELETE');
-
-    expect(gets).toHaveLength(2);
-    expect(deletes).toHaveLength(1);
-    for (const span of [...gets, ...deletes])
-      expect(attributesOf(span.attributes)[A.sessionHash]).toBeUndefined();
-
-    const exported = Buffer.concat(
-      sink.packets.slice(beforePackets).map((packet) => packet.bytes),
-    ).toString('utf8');
-    expect(exported).not.toContain(forgedSession);
-    expect(exported).not.toContain(rejectedSession);
-  });
-
-  // This test fails if someone emits agentrail.mcp.session.id_hash on GET or DELETE
-  // when the server responds with status >= 400, or forgets the session on a failed DELETE.
-  it('records no session hash on GET or DELETE returning status >= 400 and keeps the session after a failed DELETE', async () => {
-    const sessionId = `synthetic-status-${randomUUID()}`;
-    const statuses = [404, 401, 401, 404, 200];
-    let step = 0;
-    const inner: Pick<McpHttpHandler, 'fetch'> = {
-      fetch: (request) => {
-        if (request.method.toUpperCase() === 'POST')
-          return Promise.resolve(
-            Response.json(
-              { jsonrpc: '2.0', id: 1, result: {} },
-              { status: 200, headers: { 'mcp-session-id': sessionId } },
-            ),
-          );
-        const status = statuses[step++] ?? 500;
-        return Promise.resolve(new Response(null, { status }));
-      },
-    };
-    const wrapped = mcp({ client: sdk }).handler(inner);
-    const origin = await serve((request) => wrapped.fetch(request));
-
-    const beforeSpans = sink.spans().length;
-
-    await send(`${origin}/mcp`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        accept: 'application/json, text/event-stream',
-      },
-      body: initializeBody(),
-    });
+    expect((await postInit(origin)).status).toBe(500);
+    expect((await postInit(origin)).status).toBe(400);
+    // Unparsed POST body hits the `only === undefined` path.
     expect(
       (
         await send(`${origin}/mcp`, {
-          method: 'GET',
-          headers: { 'mcp-session-id': sessionId },
+          method: 'POST',
+          headers: { 'content-type': 'text/plain' },
+          body: 'not-json',
         })
       ).status,
-    ).toBe(404);
-    expect(
-      (
-        await send(`${origin}/mcp`, {
-          method: 'GET',
-          headers: { 'mcp-session-id': sessionId },
-        })
-      ).status,
-    ).toBe(401);
+    ).toBe(500);
+
+    for (const id of [
+      errorPostSession,
+      rejectedPostSession,
+      unparsedErrorSession,
+      forgedSession,
+    ])
+      expect(
+        (
+          await send(`${origin}/mcp`, {
+            method: 'GET',
+            headers: { 'mcp-session-id': id },
+          })
+        ).status,
+      ).toBe(200);
     expect(
       (
         await send(`${origin}/mcp`, {
           method: 'DELETE',
-          headers: { 'mcp-session-id': sessionId },
-        })
-      ).status,
-    ).toBe(401);
-    expect(
-      (
-        await send(`${origin}/mcp`, {
-          method: 'DELETE',
-          headers: { 'mcp-session-id': sessionId },
-        })
-      ).status,
-    ).toBe(404);
-    expect(
-      (
-        await send(`${origin}/mcp`, {
-          method: 'GET',
-          headers: { 'mcp-session-id': sessionId },
+          headers: { 'mcp-session-id': forgedSession },
         })
       ).status,
     ).toBe(200);
 
     await sdk.flush();
     const recorded = sink.spans().slice(beforeSpans);
+    const initSpans = recorded.filter((span) => span.name === 'mcp.initialize');
+    const errorPostSpan = initSpans.find((span) => statusOf(span) === 500);
+    expect(sessionHashOf(errorPostSpan)).toBe(hashOf(errorPostSession));
+
+    const gets = serverSpans(recorded, 'GET');
+    const deletes = serverSpans(recorded, 'DELETE');
+    expect(gets).toHaveLength(4);
+    expect(deletes).toHaveLength(1);
+    for (const span of [...gets, ...deletes])
+      expect(sessionHashOf(span)).toBeUndefined();
+
+    const exported = exportedSince(beforePackets);
+    for (const id of [
+      errorPostSession,
+      rejectedPostSession,
+      unparsedErrorSession,
+      forgedSession,
+    ])
+      expect(exported).not.toContain(id);
+  });
+
+  // This test fails if someone emits agentrail.mcp.session.id_hash on non-2xx
+  // responses (3xx/4xx/5xx), forgets the session on a 302/401/403/500 DELETE,
+  // or fails to forget the session on a 404 DELETE.
+  it('emits no hash on non-2xx GET/DELETE, keeps the session on 302/401/403/500 DELETE, and forgets on 404 DELETE', async () => {
+    const sessionId = `synthetic-status-${randomUUID()}`;
+    const statuses = [302, 404, 401, 302, 401, 403, 500, 200, 404, 200];
+    let step = 0;
+    const inner: Pick<McpHttpHandler, 'fetch'> = {
+      fetch: (request) => {
+        if (request.method.toUpperCase() === 'POST')
+          return Promise.resolve(
+            Response.json(INIT_RESULT, {
+              status: 200,
+              headers: { 'mcp-session-id': sessionId },
+            }),
+          );
+        const status = statuses[step++] ?? 500;
+        return Promise.resolve(
+          new Response(null, {
+            status,
+            ...(status === 302 ? { headers: { location: '/other' } } : {}),
+          }),
+        );
+      },
+    };
+    const wrapped = mcp({ client: sdk }).handler(inner);
+    const origin = await serve((request) => wrapped.fetch(request));
+
+    const beforeSpans = sink.spans().length;
+    await postInit(origin);
+
+    const sequence: readonly ['GET' | 'DELETE', number][] = [
+      ['GET', 302],
+      ['GET', 404],
+      ['GET', 401],
+      ['DELETE', 302],
+      ['DELETE', 401],
+      ['DELETE', 403],
+      ['DELETE', 500],
+      ['GET', 200], // Session must still be tracked after non-2xx/non-404 DELETEs.
+      ['DELETE', 404], // 404 DELETE must forget the session without emitting a hash.
+      ['GET', 200], // Permissive 200 GET after 404 DELETE must emit no hash.
+    ];
+    for (const [method, expectedStatus] of sequence)
+      expect(
+        (
+          await send(`${origin}/mcp`, {
+            method,
+            headers: { 'mcp-session-id': sessionId },
+          })
+        ).status,
+      ).toBe(expectedStatus);
+
+    await sdk.flush();
+    const recorded = sink.spans().slice(beforeSpans);
     const gets = serverSpans(recorded, 'GET');
     const deletes = serverSpans(recorded, 'DELETE');
 
-    expect(gets).toHaveLength(3);
-    expect(deletes).toHaveLength(2);
+    expect(gets).toHaveLength(5);
+    expect(deletes).toHaveLength(5);
     for (const span of [
-      ...gets.filter(
-        (item) =>
-          Number(attributesOf(item.attributes)['http.response.status_code']) >=
-          400,
-      ),
+      ...gets.filter((item) => statusOf(item) !== 200),
       ...deletes,
     ])
-      expect(attributesOf(span.attributes)[A.sessionHash]).toBeUndefined();
+      expect(sessionHashOf(span)).toBeUndefined();
 
-    const acceptedGet = gets.find(
-      (item) =>
-        attributesOf(item.attributes)['http.response.status_code'] === 200,
-    );
-    expect(attributesOf(acceptedGet?.attributes)[A.sessionHash]).toBe(
-      hashOf(sessionId),
-    );
+    const okGets = gets.filter((item) => statusOf(item) === 200);
+    expect(okGets).toHaveLength(2);
+    expect(sessionHashOf(okGets[0])).toBe(hashOf(sessionId));
+    expect(sessionHashOf(okGets[1])).toBeUndefined();
   });
 
   // This test fails if someone does not remove the session ID from the tracked
-  // issued set after a successful DELETE (< 400).
-  it('forgets the session ID after a successful DELETE so a subsequent GET emits no session hash', async () => {
+  // issued set after a successful 2xx DELETE.
+  it('forgets the session ID after a successful 2xx DELETE so a subsequent GET emits no session hash', async () => {
     const sessionId = `synthetic-deleted-${randomUUID()}`;
     const inner: Pick<McpHttpHandler, 'fetch'> = {
       fetch: (request) => {
         if (request.method.toUpperCase() === 'POST')
           return Promise.resolve(
-            Response.json(
-              { jsonrpc: '2.0', id: 1, result: {} },
-              { status: 200, headers: { 'mcp-session-id': sessionId } },
-            ),
+            Response.json(INIT_RESULT, {
+              status: 200,
+              headers: { 'mcp-session-id': sessionId },
+            }),
           );
-        // Permissively return 200 even after DELETE so only the SDK's forget() suppresses the hash.
         return Promise.resolve(new Response(null, { status: 200 }));
       },
     };
@@ -452,15 +516,7 @@ describe('MCP session hash on GET and DELETE (handler wrapper)', () => {
     const origin = await serve((request) => wrapped.fetch(request));
 
     const beforeSpans = sink.spans().length;
-
-    await send(`${origin}/mcp`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        accept: 'application/json, text/event-stream',
-      },
-      body: initializeBody(),
-    });
+    await postInit(origin);
     expect(
       (
         await send(`${origin}/mcp`, {
@@ -480,22 +536,17 @@ describe('MCP session hash on GET and DELETE (handler wrapper)', () => {
 
     await sdk.flush();
     const recorded = sink.spans().slice(beforeSpans);
-    const [deleteSpan] = serverSpans(recorded, 'DELETE');
-    const [postDeleteGetSpan] = serverSpans(recorded, 'GET');
-
-    expect(attributesOf(deleteSpan?.attributes)[A.sessionHash]).toBe(
+    expect(sessionHashOf(serverSpans(recorded, 'DELETE')[0])).toBe(
       hashOf(sessionId),
     );
-    expect(
-      attributesOf(postDeleteGetSpan?.attributes)[A.sessionHash],
-    ).toBeUndefined();
+    expect(sessionHashOf(serverSpans(recorded, 'GET')[0])).toBeUndefined();
   });
 });
 
 describe('MCP session hash on GET and DELETE (transport wrapper)', () => {
   // This test fails if capture.transport does not correlate server-issued
-  // mcp-session-id hashes onto GET and DELETE spans through handleRequest,
-  // breaks GET SSE streaming, or emits a hash on rejected or post-delete requests.
+  // mcp-session-id hashes onto GET and DELETE spans through Web Standard
+  // handleRequest, breaks GET SSE streaming, or emits a hash on rejected requests.
   it('records the exact same session hash on stateful WebStandardStreamableHTTPServerTransport GET and DELETE without breaking SSE streaming', async () => {
     const capture = mcp({ client: sdk });
     const inner = new WebStandardStreamableHTTPServerTransport({
@@ -503,138 +554,90 @@ describe('MCP session hash on GET and DELETE (transport wrapper)', () => {
       enableJsonResponse: true,
     });
     const transport = capture.transport(inner);
-    const server = new McpServer({ name: 'synthetic-server', version: '1' });
-    await server.connect(transport);
+    await new McpServer({ name: 'synthetic-server', version: '1' }).connect(
+      transport,
+    );
 
     const origin = await serve((request) => transport.handleRequest(request));
     const beforeSpans = sink.spans().length;
     const beforePackets = sink.packets.length;
 
-    const post = await send(`${origin}/mcp`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        accept: 'application/json, text/event-stream',
-      },
-      body: initializeBody(),
-    });
+    const post = await postInit(origin);
     expect(post.status).toBe(200);
     const sessionId = inner.sessionId;
     if (sessionId === undefined) throw new Error('No MCP session issued.');
     expect(post.headers['mcp-session-id']).toBe(sessionId);
 
-    // Forged session ID is rejected with 404 and emits no session hash.
-    const forgedGet = await send(`${origin}/mcp`, {
-      method: 'GET',
-      headers: {
-        accept: 'text/event-stream',
-        'mcp-session-id': 'synthetic-forged-transport-session',
-      },
-    });
-    expect(forgedGet.status).toBe(404);
+    expect(
+      (
+        await send(`${origin}/mcp`, {
+          method: 'GET',
+          headers: {
+            accept: 'text/event-stream',
+            'mcp-session-id': 'synthetic-forged-transport-session',
+          },
+        })
+      ).status,
+    ).toBe(404);
+    expect(
+      (
+        await send(`${origin}/mcp`, {
+          method: 'GET',
+          headers: { 'mcp-session-id': sessionId },
+        })
+      ).status,
+    ).toBe(406);
 
-    // Real session ID with missing Accept header is rejected with 406 and emits no session hash.
-    const notAcceptableGet = await send(`${origin}/mcp`, {
-      method: 'GET',
-      headers: { 'mcp-session-id': sessionId },
-    });
-    expect(notAcceptableGet.status).toBe(406);
-
-    // Real GET opens a live standalone SSE stream; server notifications flow
-    // through it untouched until DELETE closes the session and ends the stream.
-    const sseReady = Promise.withResolvers<number>();
-    const sseChunk = Promise.withResolvers<string>();
-    const sseDone = Promise.withResolvers<undefined>();
-    let sseBody = '';
-    const sseRequest = httpRequest(
-      `${origin}/mcp`,
-      {
-        method: 'GET',
-        headers: {
-          accept: 'text/event-stream',
-          'mcp-session-id': sessionId,
-        },
-      },
-      (response) => {
-        sseReady.resolve(response.statusCode ?? 0);
-        response.setEncoding('utf8');
-        response.on('data', (chunk: string) => {
-          sseBody += chunk;
-          if (sseBody.includes('synthetic-stream-event'))
-            sseChunk.resolve(sseBody);
-        });
-        response.on('end', () => {
-          sseDone.resolve(undefined);
-        });
-      },
-    );
-    sseRequest.on('error', (error) => {
-      sseReady.reject(error);
-      sseChunk.reject(error);
-      sseDone.reject(error);
-    });
-    sseRequest.end();
-    expect(await sseReady.promise).toBe(200);
+    const sse = openSse(origin, sessionId, 'synthetic-stream-event');
+    expect(await sse.ready).toBe(200);
     await transport.send({
       jsonrpc: '2.0',
       method: 'notifications/synthetic',
       params: { event: 'synthetic-stream-event' },
     });
-    expect(await sseChunk.promise).toContain('synthetic-stream-event');
+    expect(await sse.chunk).toContain('synthetic-stream-event');
 
-    const del = await send(`${origin}/mcp`, {
-      method: 'DELETE',
-      headers: { 'mcp-session-id': sessionId },
-    });
-    expect(del.status).toBe(200);
-    await sseDone.promise;
+    expect(
+      (
+        await send(`${origin}/mcp`, {
+          method: 'DELETE',
+          headers: { 'mcp-session-id': sessionId },
+        })
+      ).status,
+    ).toBe(200);
+    await sse.done;
 
-    // Subsequent GET reusing the terminated session ID returns 404 and emits no session hash.
-    const afterDeleteGet = await send(`${origin}/mcp`, {
-      method: 'GET',
-      headers: {
-        accept: 'text/event-stream',
-        'mcp-session-id': sessionId,
-      },
-    });
-    expect(afterDeleteGet.status).toBe(404);
+    expect(
+      (
+        await send(`${origin}/mcp`, {
+          method: 'GET',
+          headers: { accept: 'text/event-stream', 'mcp-session-id': sessionId },
+        })
+      ).status,
+    ).toBe(404);
 
     await sdk.flush();
     const recorded = sink.spans().slice(beforeSpans);
     const expected = hashOf(sessionId);
-
-    const initSpan = recorded.find((span) => span.name === 'mcp.initialize');
     const gets = serverSpans(recorded, 'GET');
-    const [deleteSpan] = serverSpans(recorded, 'DELETE');
 
-    expect(attributesOf(initSpan?.attributes)[A.sessionHash]).toBe(expected);
-    expect(attributesOf(deleteSpan?.attributes)[A.sessionHash]).toBe(expected);
-
-    const acceptedGet = gets.find(
-      (span) =>
-        attributesOf(span.attributes)['http.response.status_code'] === 200,
+    expect(
+      sessionHashOf(recorded.find((span) => span.name === 'mcp.initialize')),
+    ).toBe(expected);
+    expect(sessionHashOf(serverSpans(recorded, 'DELETE')[0])).toBe(expected);
+    expect(sessionHashOf(gets.find((span) => statusOf(span) === 200))).toBe(
+      expected,
     );
-    expect(attributesOf(acceptedGet?.attributes)[A.sessionHash]).toBe(expected);
-
-    const rejectedGets = gets.filter(
-      (span) =>
-        Number(attributesOf(span.attributes)['http.response.status_code']) >=
-        400,
-    );
+    const rejectedGets = gets.filter((span) => statusOf(span) >= 400);
     expect(rejectedGets).toHaveLength(3);
     for (const span of rejectedGets)
-      expect(attributesOf(span.attributes)[A.sessionHash]).toBeUndefined();
-
-    const exported = Buffer.concat(
-      sink.packets.slice(beforePackets).map((packet) => packet.bytes),
-    ).toString('utf8');
-    expect(exported).not.toContain(sessionId);
+      expect(sessionHashOf(span)).toBeUndefined();
+    expect(exportedSince(beforePackets)).not.toContain(sessionId);
   });
 
   // This test fails if capture.transport trusts an unissued mcp-session-id or
-  // fails to forget the session ID after a successful DELETE even when the
-  // transport still returns 200.
-  it('forgets a deleted session and ignores unissued sessions on transport.handleRequest even when status is 200', async () => {
+  // fails to forget the session ID after a successful DELETE on Web Standard handleRequest.
+  it('forgets a deleted session and ignores unissued sessions on Web Standard transport.handleRequest even when status is 200', async () => {
     const sessionId = `synthetic-custom-transport-${randomUUID()}`;
     const custom: Transport & {
       handleRequest(request: Request): Promise<Response>;
@@ -643,106 +646,286 @@ describe('MCP session hash on GET and DELETE (transport wrapper)', () => {
       send: () => Promise.resolve(),
       close: () => Promise.resolve(),
       handleRequest(request: Request) {
-        if (request.method.toUpperCase() === 'POST') {
-          this.sessionId = sessionId;
+        if (request.method.toUpperCase() === 'POST')
           return Promise.resolve(
-            Response.json(
-              { jsonrpc: '2.0', id: 1, result: {} },
-              { status: 200, headers: { 'mcp-session-id': sessionId } },
-            ),
+            Response.json(INIT_RESULT, {
+              status: 200,
+              headers: { 'mcp-session-id': sessionId },
+            }),
           );
-        }
         return Promise.resolve(new Response(null, { status: 200 }));
       },
     };
     const transport = mcp({ client: sdk }).transport(custom);
     const beforeSpans = sink.spans().length;
 
-    await sdk.milestone(
-      'get.forged',
-      { surface: 'http', kind: 'http.request' },
-      () =>
+    const call = (name: string, method: string, header?: string) =>
+      sdk.milestone(name, { surface: 'http', kind: 'http.request' }, () =>
         transport.handleRequest(
           new Request('http://synthetic.test/mcp', {
-            method: 'GET',
-            headers: { 'mcp-session-id': 'synthetic-forged' },
+            method,
+            headers: {
+              ...(method === 'POST'
+                ? { 'content-type': 'application/json' }
+                : {}),
+              ...(header === undefined ? {} : { 'mcp-session-id': header }),
+            },
+            ...(method === 'POST' ? { body: INIT_BODY } : {}),
           }),
         ),
-    );
-    await sdk.milestone(
-      'post.init',
-      { surface: 'http', kind: 'http.request' },
-      () =>
-        transport.handleRequest(
-          new Request('http://synthetic.test/mcp', {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: initializeBody(),
-          }),
-        ),
-    );
-    await sdk.milestone(
-      'get.valid',
-      { surface: 'http', kind: 'http.request' },
-      () =>
-        transport.handleRequest(
-          new Request('http://synthetic.test/mcp', {
-            method: 'GET',
-            headers: { 'mcp-session-id': sessionId },
-          }),
-        ),
-    );
-    await sdk.milestone(
-      'delete.valid',
-      { surface: 'http', kind: 'http.request' },
-      () =>
-        transport.handleRequest(
-          new Request('http://synthetic.test/mcp', {
-            method: 'DELETE',
-            headers: { 'mcp-session-id': sessionId },
-          }),
-        ),
-    );
-    await sdk.milestone(
-      'get.after-delete',
-      { surface: 'http', kind: 'http.request' },
-      () =>
-        transport.handleRequest(
-          new Request('http://synthetic.test/mcp', {
-            method: 'GET',
-            headers: { 'mcp-session-id': sessionId },
-          }),
-        ),
-    );
+      );
+
+    await call('get.forged', 'GET', 'synthetic-forged');
+    await call('post.init', 'POST');
+    await call('get.valid', 'GET', sessionId);
+    await call('delete.valid', 'DELETE', sessionId);
+    await call('get.after-delete', 'GET', sessionId);
 
     await sdk.flush();
     const recorded = sink.spans().slice(beforeSpans);
-    const hashOfSpan = (name: string) =>
-      attributesOf(recorded.find((span) => span.name === name)?.attributes)[
-        A.sessionHash
-      ];
+    const byName = (name: string) =>
+      sessionHashOf(recorded.find((span) => span.name === name));
 
-    expect(hashOfSpan('get.forged')).toBeUndefined();
-    expect(hashOfSpan('get.valid')).toBe(hashOf(sessionId));
-    expect(hashOfSpan('delete.valid')).toBe(hashOf(sessionId));
-    expect(hashOfSpan('get.after-delete')).toBeUndefined();
+    expect(byName('get.forged')).toBeUndefined();
+    expect(byName('get.valid')).toBe(hashOf(sessionId));
+    expect(byName('delete.valid')).toBe(hashOf(sessionId));
+    expect(byName('get.after-delete')).toBeUndefined();
+  });
+
+  // This test fails if capture.transport ignores Node (IncomingMessage, ServerResponse)
+  // transports (like NodeStreamableHTTPServerTransport using writeHead + target.sessionId),
+  // attaches its close listener after HTTP capture ends the span, or breaks SSE streaming.
+  it('correlates GET and DELETE on a Node (IncomingMessage, ServerResponse) transport using writeHead and target.sessionId', async () => {
+    const capture = mcp({ client: sdk });
+    const web = new WebStandardStreamableHTTPServerTransport({
+      sessionIdGenerator: () => randomUUID(),
+      enableJsonResponse: true,
+    });
+    // Mirrors @modelcontextprotocol/node's NodeStreamableHTTPServerTransport:
+    // delegates to WebStandardStreamableHTTPServerTransport and writes via res.writeHead.
+    const nodeTransport: Transport & {
+      handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void>;
+    } = {
+      get sessionId() {
+        return web.sessionId;
+      },
+      get onmessage() {
+        return web.onmessage;
+      },
+      set onmessage(handler) {
+        if (handler === undefined) delete web.onmessage;
+        else web.onmessage = handler;
+      },
+      get onclose() {
+        return web.onclose;
+      },
+      set onclose(handler) {
+        if (handler === undefined) delete web.onclose;
+        else web.onclose = handler;
+      },
+      get onerror() {
+        return web.onerror;
+      },
+      set onerror(handler) {
+        if (handler === undefined) delete web.onerror;
+        else web.onerror = handler;
+      },
+      start: () => web.start(),
+      send: (message, sendOptions) =>
+        web.send(
+          message,
+          sendOptions?.relatedRequestId === undefined
+            ? undefined
+            : { relatedRequestId: sendOptions.relatedRequestId },
+        ),
+      close: () => web.close(),
+      async handleRequest(req, res) {
+        const response = await web.handleRequest(await fetchRequestOf(req));
+        await writeFetchResponse(response, req, res);
+      },
+    };
+    const transport = capture.transport(nodeTransport);
+    await new McpServer({ name: 'synthetic-server', version: '1' }).connect(
+      transport,
+    );
+
+    const origin = await serveNode((req, res) =>
+      transport.handleRequest(req, res),
+    );
+    const beforeSpans = sink.spans().length;
+    const beforePackets = sink.packets.length;
+
+    const post = await postInit(origin);
+    expect(post.status).toBe(200);
+    const sessionId = web.sessionId;
+    if (sessionId === undefined) throw new Error('No MCP session issued.');
+
+    expect(
+      (
+        await send(`${origin}/mcp`, {
+          method: 'GET',
+          headers: {
+            accept: 'text/event-stream',
+            'mcp-session-id': 'synthetic-forged-node-session',
+          },
+        })
+      ).status,
+    ).toBe(404);
+
+    const sse = openSse(origin, sessionId, 'synthetic-node-sse');
+    expect(await sse.ready).toBe(200);
+    await transport.send({
+      jsonrpc: '2.0',
+      method: 'notifications/synthetic',
+      params: { event: 'synthetic-node-sse' },
+    });
+    expect(await sse.chunk).toContain('synthetic-node-sse');
+
+    expect(
+      (
+        await send(`${origin}/mcp`, {
+          method: 'DELETE',
+          headers: { 'mcp-session-id': sessionId },
+        })
+      ).status,
+    ).toBe(200);
+    await sse.done;
+
+    expect(
+      (
+        await send(`${origin}/mcp`, {
+          method: 'GET',
+          headers: { accept: 'text/event-stream', 'mcp-session-id': sessionId },
+        })
+      ).status,
+    ).toBe(404);
+
+    await sdk.flush();
+    const recorded = sink.spans().slice(beforeSpans);
+    const expected = hashOf(sessionId);
+    const gets = serverSpans(recorded, 'GET');
+
+    expect(
+      sessionHashOf(recorded.find((span) => span.name === 'mcp.initialize')),
+    ).toBe(expected);
+    expect(sessionHashOf(gets.find((span) => statusOf(span) === 200))).toBe(
+      expected,
+    );
+    expect(sessionHashOf(serverSpans(recorded, 'DELETE')[0])).toBe(expected);
+    const rejectedGets = gets.filter((span) => statusOf(span) >= 400);
+    expect(rejectedGets).toHaveLength(2);
+    for (const span of rejectedGets)
+      expect(sessionHashOf(span)).toBeUndefined();
+    expect(exportedSince(beforePackets)).not.toContain(sessionId);
+  });
+
+  // This test fails if Node handleRequest does not read res.getHeader('mcp-session-id')
+  // on 2xx POST, admits a non-2xx POST, accepts forged or duplicate session headers,
+  // emits on 302/401, or forgets on 401 DELETE / fails to forget on 200 DELETE.
+  it('learns from res.getHeader on Node transport POST and enforces status, duplicate-header, and DELETE rules', async () => {
+    const rejectedSession = `synthetic-node-500-${randomUUID()}`;
+    const issuedSession = `synthetic-node-header-${randomUUID()}`;
+    const postStatuses = [500, 200];
+    const nonPostStatuses = [200, 200, 200, 302, 401, 200, 401, 200, 200];
+    let postStep = 0;
+    let otherStep = 0;
+
+    const customNode: Transport & {
+      handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void>;
+    } = {
+      start: () => Promise.resolve(),
+      send: () => Promise.resolve(),
+      close: () => Promise.resolve(),
+      handleRequest(req, res) {
+        if ((req.method ?? '').toUpperCase() === 'POST') {
+          const status = postStatuses[postStep++] ?? 500;
+          // Uses res.setHeader without setting `this.sessionId`.
+          res.setHeader(
+            'mcp-session-id',
+            status === 200 ? issuedSession : rejectedSession,
+          );
+          res.statusCode = status;
+          res.end();
+          return Promise.resolve();
+        }
+        const status = nonPostStatuses[otherStep++] ?? 500;
+        if (status === 302) res.setHeader('location', '/redirect');
+        res.statusCode = status;
+        res.end();
+        return Promise.resolve();
+      },
+    };
+    const transport = mcp({ client: sdk }).transport(customNode);
+    const origin = await serveNode((req, res) =>
+      transport.handleRequest(req, res),
+    );
+    const beforeSpans = sink.spans().length;
+
+    expect((await postInit(origin)).status).toBe(500);
+    expect((await postInit(origin)).status).toBe(200);
+
+    const calls: readonly ['GET' | 'DELETE', string | string[], number][] = [
+      ['GET', rejectedSession, 200],
+      ['GET', 'synthetic-forged-node', 200],
+      ['GET', [issuedSession, issuedSession], 200],
+      ['GET', issuedSession, 302],
+      ['GET', issuedSession, 401],
+      ['GET', issuedSession, 200],
+      ['DELETE', issuedSession, 401],
+      ['DELETE', issuedSession, 200],
+      ['GET', issuedSession, 200],
+    ];
+    for (const [method, header, expectedStatus] of calls)
+      expect(
+        (
+          await send(`${origin}/mcp`, {
+            method,
+            headers: { 'mcp-session-id': header },
+          })
+        ).status,
+      ).toBe(expectedStatus);
+
+    await sdk.flush();
+    const recorded = sink.spans().slice(beforeSpans);
+    const gets = serverSpans(recorded, 'GET');
+    const deletes = serverSpans(recorded, 'DELETE');
+
+    expect(gets).toHaveLength(7);
+    expect(deletes).toHaveLength(2);
+    expect(gets.map(sessionHashOf)).toEqual([
+      undefined, // rejected 500 POST session
+      undefined, // forged session
+      undefined, // duplicate mcp-session-id header
+      undefined, // 302 GET
+      undefined, // 401 GET
+      hashOf(issuedSession), // accepted 200 GET
+      undefined, // 200 GET after 200 DELETE forgot the session
+    ]);
+    expect(deletes.map(sessionHashOf)).toEqual([
+      undefined, // 401 DELETE (kept session alive for next DELETE)
+      hashOf(issuedSession), // 200 DELETE
+    ]);
   });
 });
 
 describe('MCP issued-session cache bound', () => {
   // This test fails if the issued-session cache is unbounded (never evicts the
-  // oldest untouched session past its cap) or drops newly issued sessions.
+  // oldest untouched session past its cap) or drops newly issued/refreshed sessions.
   it('evicts the oldest untouched session once the cache passes its cap while retaining active and recent sessions', async () => {
     let nextId = 0;
+    let overrideId: string | undefined;
     const inner: Pick<McpHttpHandler, 'fetch'> = {
       fetch: (request) => {
-        if (request.method.toUpperCase() === 'POST')
+        if (request.method.toUpperCase() === 'POST') {
+          const id = overrideId ?? `synthetic-cap-${nextId++}`;
+          overrideId = undefined;
           return Promise.resolve(
             new Response(null, {
               status: 200,
-              headers: { 'mcp-session-id': `synthetic-cap-${nextId++}` },
+              headers: { 'mcp-session-id': id },
             }),
           );
+        }
         return Promise.resolve(new Response(null, { status: 200 }));
       },
     };
@@ -753,14 +936,20 @@ describe('MCP issued-session cache bound', () => {
         { parsedBody: {} },
       );
 
-    // Touch synthetic-cap-0 so synthetic-cap-1 becomes the least recently used.
+    // Touch synthetic-cap-0 via GET and synthetic-cap-1 via POST re-issue so
+    // synthetic-cap-2 becomes the least recently used entry.
     await wrapped.fetch(
       new Request('http://synthetic.test/mcp', {
         method: 'GET',
         headers: { 'mcp-session-id': 'synthetic-cap-0' },
       }),
     );
-    // Issuing one more session evicts synthetic-cap-1 and retains 0 and 10000.
+    overrideId = 'synthetic-cap-1';
+    await wrapped.fetch(
+      new Request('http://synthetic.test/mcp', { method: 'POST' }),
+      { parsedBody: {} },
+    );
+    // Issuing one new session evicts synthetic-cap-2 and retains 0, 1, and 10000.
     await wrapped.fetch(
       new Request('http://synthetic.test/mcp', { method: 'POST' }),
       { parsedBody: {} },
@@ -770,6 +959,7 @@ describe('MCP issued-session cache bound', () => {
     for (const id of [
       'synthetic-cap-0',
       'synthetic-cap-1',
+      'synthetic-cap-2',
       'synthetic-cap-10000',
     ])
       await sdk.milestone(
@@ -786,14 +976,13 @@ describe('MCP issued-session cache bound', () => {
 
     await sdk.flush();
     const recorded = sink.spans().slice(beforeSpans);
-    const hashOfSpan = (name: string) =>
-      attributesOf(recorded.find((span) => span.name === name)?.attributes)[
-        A.sessionHash
-      ];
+    const byName = (name: string) =>
+      sessionHashOf(recorded.find((span) => span.name === name));
 
-    expect(hashOfSpan('get.synthetic-cap-0')).toBe(hashOf('synthetic-cap-0'));
-    expect(hashOfSpan('get.synthetic-cap-1')).toBeUndefined();
-    expect(hashOfSpan('get.synthetic-cap-10000')).toBe(
+    expect(byName('get.synthetic-cap-0')).toBe(hashOf('synthetic-cap-0'));
+    expect(byName('get.synthetic-cap-1')).toBe(hashOf('synthetic-cap-1'));
+    expect(byName('get.synthetic-cap-2')).toBeUndefined();
+    expect(byName('get.synthetic-cap-10000')).toBe(
       hashOf('synthetic-cap-10000'),
     );
   });

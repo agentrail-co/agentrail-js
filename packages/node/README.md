@@ -162,6 +162,12 @@ version and protocol, the keyed hash of its `Mcp-Session-Id` (none for a
 stateless server), the size of the request and response as JSON, and its
 JSON-RPC error code or `isError` result.
 
+On stateful Streamable HTTP servers, `capture.handler` and `capture.transport`
+also track server-issued `Mcp-Session-Id` values in a bounded per-process cache
+and attach the same keyed hash to the active request span of accepted `GET` and
+`DELETE` requests (removing the session on a `2xx` or `404` `DELETE`). Sessions
+issued by another process or never issued by this server are not hashed.
+
 A call that came over HTTP also carries what its HTTP request said of
 itself: the method, the URL (its query dropped, but for Agentrail's own
 markers), the user agent, `Accept` and `Accept-Encoding`, the names of its
